@@ -3,6 +3,9 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import os
+import socket
+import threading
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bridge
@@ -117,3 +120,30 @@ class CommandTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SocketOwnerTests(unittest.TestCase):
+    def test_request_sends_nothing_to_another_accounts_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'video-trans.sock')
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(path)
+            server.listen(1)
+            self.addCleanup(server.close)
+            received = []
+
+            def run():
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(1)
+                    try:
+                        received.append(connection.recv(4096))
+                    except OSError:
+                        pass
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            with patch.object(bridge, 'socket_path', return_value=path), patch('core.peer_is_me', return_value=False):
+                with self.assertRaises(PermissionError):
+                    bridge.request(dict(action='configure', token='private-token'))
+            thread.join(2)
+            self.assertEqual(received, [b''])

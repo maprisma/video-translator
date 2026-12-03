@@ -52,14 +52,102 @@ pub fn bridge_script() -> PathBuf {
         .join("bridge.sh")
 }
 
-// The controller's owner-only socket (bridge.socket_path() in the backend).
-pub fn socket_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+fn uid() -> u32 {
     // SAFETY: getuid cannot fail.
-    let uid = unsafe { libc::getuid() };
-    runtime.join(format!("video-trans-{uid}.sock"))
+    unsafe { libc::getuid() }
+}
+
+// A folder no other account can change names in: ours or root's, not writable by group or
+// others, or root's with the sticky bit (as /tmp). As core._closed_folder in the backend.
+fn closed_folder(info: &std::fs::Metadata, me: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = info.mode();
+    info.file_type().is_dir()
+        && (info.uid() == 0 || info.uid() == me)
+        && (mode & 0o022 == 0 || (info.uid() == 0 && mode & 0o1000 != 0))
+}
+
+// `root` when it is a real folder of this user that group and others cannot write, under
+// folders (from / down) no other account can change; as core._private_runtime.
+fn private_runtime(root: &std::ffi::OsStr, me: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    let raw = std::path::Path::new(root);
+    if !raw.is_absolute() {
+        return None;
+    }
+    // Lexically normalised like os.path.normpath: "." and "//" dropped, ".." removes a name.
+    let mut path = PathBuf::from("/");
+    for part in raw.components() {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::ParentDir => {
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+    let info = std::fs::symlink_metadata(&path).ok()?;
+    if !info.file_type().is_dir() || info.uid() != me || info.mode() & 0o022 != 0 {
+        return None;
+    }
+    let mut above = path.parent();
+    while let Some(folder) = above {
+        if !closed_folder(&std::fs::symlink_metadata(folder).ok()?, me) {
+            return None;
+        }
+        above = folder.parent();
+    }
+    Some(path)
+}
+
+// The folder for the controller socket and the locks, the same one as core.runtime_dir() in
+// the backend: $XDG_RUNTIME_DIR when it is private (see private_runtime), else
+// <fallback_base>/video-trans-<uid>, made 0700 and checked to be a real folder of this user
+// without group or other bits. Never shared /tmp itself.
+pub fn runtime_dir_in(runtime: Option<&std::ffi::OsStr>, fallback_base: &std::path::Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let me = uid();
+    if let Some(checked) = runtime.filter(|r| !r.is_empty()).and_then(|r| private_runtime(r, me)) {
+        return Ok(checked);
+    }
+    let fallback = fallback_base.join(format!("video-trans-{me}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&fallback) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let info = std::fs::symlink_metadata(&fallback).map_err(|e| e.to_string())?;
+    if !info.file_type().is_dir() || info.uid() != me || info.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is not a private folder of yours; set XDG_RUNTIME_DIR or remove it.",
+            fallback.display()
+        ));
+    }
+    Ok(fallback)
+}
+
+pub fn runtime_dir() -> Result<PathBuf, String> {
+    runtime_dir_in(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::path::Path::new("/tmp"),
+    )
+}
+
+// The controller's owner-only socket (bridge.socket_path() in the backend); None when there is
+// no private folder for it.
+pub fn socket_path() -> Option<PathBuf> {
+    runtime_dir()
+        .ok()
+        .map(|dir| dir.join(format!("video-trans-{}.sock", uid())))
+}
+
+// Connect to the controller's socket, only when its other end runs as this user
+// (SO_PEERCRED), checked before anything is sent.
+pub async fn connect_controller(path: &std::path::Path) -> Option<tokio::net::UnixStream> {
+    let stream = tokio::net::UnixStream::connect(path).await.ok()?;
+    let peer = stream.peer_cred().ok()?;
+    (peer.uid() == uid()).then_some(stream)
 }
 
 pub fn sibling(name: &str) -> PathBuf {
@@ -124,12 +212,12 @@ pub async fn request(payload: Value) -> Value {
 // The light poll ({running, starting}) straight on the controller's socket, so nothing is
 // started while Maprisma Video Translator is off. None when no controller runs.
 pub async fn brief() -> Option<Value> {
-    let path = socket_path();
+    let path = socket_path()?;
     if !path.exists() {
         return None;
     }
     let ask = async {
-        let mut stream = tokio::net::UnixStream::connect(path).await.ok()?;
+        let mut stream = connect_controller(&path).await?;
         stream.write_all(b"{\"action\": \"brief\"}\n").await.ok()?;
         let mut line = String::new();
         BufReader::new(stream.take(65536))
@@ -245,5 +333,78 @@ pub fn check_detail(check: &Value, state: &Value) -> String {
         detail.into()
     } else {
         tr(detail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // A fresh folder of this test under the system temp folder (root's, sticky), mode 0700.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vt-control-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn private_xdg_runtime_dir_is_used() {
+        let base = scratch("private");
+        let runtime = base.join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spelled = format!("{}/./x/../run/", base.display());
+        let got = runtime_dir_in(Some(std::ffi::OsStr::new(&spelled)), &base).unwrap();
+        assert_eq!(got, runtime);
+        assert!(!base.join(format!("video-trans-{}", uid())).exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn open_link_or_relative_runtime_falls_back_to_a_private_folder() {
+        let base = scratch("fallback");
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let private = base.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let fallback = base.join(format!("video-trans-{}", uid()));
+        for runtime in [Some(open.as_os_str()), Some(link.as_os_str()), Some(std::ffi::OsStr::new("run/user")),
+                        Some(std::ffi::OsStr::new("")), None] {
+            assert_eq!(runtime_dir_in(runtime, &base).unwrap(), fallback, "{runtime:?}");
+        }
+        let info = std::fs::symlink_metadata(&fallback).unwrap();
+        assert!(info.is_dir());
+        assert_eq!(info.mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_open_or_linked_fallback_is_refused() {
+        let base = scratch("refused");
+        let fallback = base.join(format!("video-trans-{}", uid()));
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(runtime_dir_in(None, &base).unwrap_err().contains("not a private folder"));
+        std::fs::remove_dir(&fallback).unwrap();
+        let target = base.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, &fallback).unwrap();
+        assert!(runtime_dir_in(None, &base).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn socket_path_lives_in_the_runtime_dir() {
+        if let (Some(path), Ok(dir)) = (socket_path(), runtime_dir()) {
+            assert_eq!(path, dir.join(format!("video-trans-{}.sock", uid())));
+        }
     }
 }

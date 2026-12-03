@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QScrollArea,
     QPushButton, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from core import (CONFIG, LANGUAGES, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
+from core import (CONFIG, LANGUAGES, endpoint_destination, peer_fd_is_me, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
                   save_json, text_color_options, valid_text_color)
 
 
@@ -209,7 +209,7 @@ class Window(QMainWindow):
                               ('Border thickness', self.border_width),
                               ('Retained caption paragraphs', self.history)]:
             self.form.addRow(label, widget)
-        hint = QLabel('Local: recognized text goes to llama.cpp / Ollama. Online: recognized text is sent to your endpoint.\n'
+        hint = QLabel('Recognized text goes to the endpoint: it stays on this computer only for a loopback address; any other server must use HTTPS.\n'
                       'Authentication accepts API keys or existing bearer tokens; browser OAuth login is not included.\n'
                       'Each caption expires after the selected display duration.')
         hint.setWordWrap(True)
@@ -574,7 +574,9 @@ class Window(QMainWindow):
         self.text_color.setCurrentIndex(self.text_color.findData(value))
 
     def snapshot(self):
-        return dict(settings=self.current_settings(), models=self.models, checks=self.checks,
+        settings = self.current_settings()
+        return dict(settings=settings, models=self.models, checks=self.checks,
+                    destination=endpoint_destination(settings['endpoint']),
                     outputs=[dict(name=self.output.itemData(i), label=self.output.itemText(i)) for i in range(self.output.count())],
                     running=self.running, starting=self.starting, downloading=self.downloading, stopping=self.stopping, overlay=self.overlay_visible(),
                     key_ready=bool(self.token.text()), remember_token=self.remember.isChecked(),
@@ -592,7 +594,7 @@ class Window(QMainWindow):
             if key in values:
                 field.setCurrentText(str(values[key]))
         if 'endpoint' in values:
-            endpoint = str(values['endpoint'])
+            endpoint = str(values['endpoint']).strip()
             if endpoint != self.endpoint.text():
                 self.endpoint.setText(endpoint)
                 self.load_token()
@@ -708,6 +710,8 @@ def main():
     socket = QLocalSocket()
     socket.connectToServer(name)
     if socket.waitForConnected(300):
+        if not peer_fd_is_me(socket.socketDescriptor()):
+            raise RuntimeError('The Maprisma Video Translator socket belongs to another user account; refusing to use it.')
         socket.write(b'{"action":"state"}\n' if '--controller' in sys.argv else b'{"action":"show"}\n')
         socket.waitForBytesWritten(300)
         return 0
@@ -736,8 +740,8 @@ def main():
                     request = json.loads(line)
                     keep = isinstance(request, dict) and request.get('keep') is True
                     response = window.handle_request(request)
-                except (ValueError, TypeError, AttributeError) as exc:
-                    response = dict(error=str(exc))
+                except (ValueError, TypeError, AttributeError, KeyError, OverflowError, OSError) as exc:
+                    response = dict(error=str(exc) if not isinstance(exc, KeyError) else f'Missing value {exc}')
                 connection.write((json.dumps(response) + '\n').encode())
                 connection.flush()
                 if not keep:

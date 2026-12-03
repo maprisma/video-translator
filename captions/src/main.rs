@@ -15,7 +15,6 @@
 // scaled to 5 %, into memory; only its mean brightness goes to the controller. Nothing is stored.
 
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -66,37 +65,28 @@ fn main() -> cosmic::iced::Result {
     cosmic::app::run::<Captions>(settings, ())
 }
 
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
 fn single_instance() -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(runtime_dir().join("maprisma-video-translator-captions.lock"))
+        // In the private runtime folder (the control crate's runtime_dir), never shared /tmp.
+        .open(maprisma_video_translator_control::runtime_dir().ok()?.join("maprisma-video-translator-captions.lock"))
         .ok()?;
     // SAFETY: flock on a file descriptor we own; the lock lives as long as the file.
     let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     locked.then_some(file)
 }
 
-// The controller's owner-only socket (bridge.socket_path() in the backend).
-fn socket_path() -> PathBuf {
-    // SAFETY: getuid cannot fail.
-    let uid = unsafe { libc::getuid() };
-    runtime_dir().join(format!("video-trans-{uid}.sock"))
-}
-
 // One request straight on the controller's socket; None when no controller runs.
 async fn poll(payload: Value) -> Option<Value> {
-    let path = socket_path();
+    let path = maprisma_video_translator_control::socket_path()?;
     if !path.exists() {
         return None;
     }
     let ask = async {
-        let mut stream = tokio::net::UnixStream::connect(path).await.ok()?;
+        // Only a controller of this user gets the payload (SO_PEERCRED).
+        let mut stream = maprisma_video_translator_control::connect_controller(&path).await?;
         stream.write_all(format!("{payload}\n").as_bytes()).await.ok()?;
         let mut reader = BufReader::new(stream.take(MAX_REPLY as u64));
         let mut line = String::new();

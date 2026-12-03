@@ -314,6 +314,8 @@ class Backend:
             for line in sys.stdin:
                 try:
                     command = json.loads(line)
+                    if not isinstance(command, dict):
+                        raise ValueError('Backend command must be an object')
                     if command.get('action') in ('stop', 'quit'):
                         self.cancel()
                     self.jobs.put(command)

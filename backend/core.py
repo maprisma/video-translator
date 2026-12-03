@@ -1,9 +1,12 @@
 """Playback discovery, provider protocol and owned-resource lifecycle; no Qt imports."""
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -144,6 +147,71 @@ def suggest_model(models, target):
     return model, reason
 
 
+def _closed_folder(info):
+    """A folder no other account can change names in: ours or root's, not writable by group or
+    others, or root's with the sticky bit (as /tmp: names in it stay theirs)."""
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid()):
+        return False
+    return not info.st_mode & 0o022 or (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX))
+
+
+def _private_runtime(root):
+    """root when it is a real folder of this user that group and others cannot write, under
+    folders (from / down) no other account can change (as shot_save.runtime_root); else None."""
+    if not root or not os.path.isabs(root):
+        return None
+    root = os.path.normpath(root)
+    try:
+        info = os.lstat(root)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            return None
+        above = os.path.dirname(root)
+        while True:
+            if not _closed_folder(os.lstat(above)):
+                return None
+            if above == '/':
+                return Path(root)
+            above = os.path.dirname(above)
+    except OSError:
+        return None
+
+
+def runtime_dir(fallback_base='/tmp'):
+    """The folder for the controller socket, the setup status and the locks: $XDG_RUNTIME_DIR when
+    it is private (see _private_runtime), else /tmp/video-trans-<uid>, made 0700 here and checked
+    to be a real folder of this user without group or other bits. Never shared /tmp or the cwd."""
+    checked = _private_runtime(os.environ.get('XDG_RUNTIME_DIR') or '')
+    if checked:
+        return checked
+    uid = os.getuid()
+    fallback = Path(fallback_base) / f'video-trans-{uid}'
+    try:
+        os.mkdir(fallback, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(fallback)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise RuntimeError(f'{fallback} is not a private folder of yours; set XDG_RUNTIME_DIR or remove it.')
+    return fallback
+
+
+def peer_is_me(connection):
+    """The other end of a connected Unix socket runs as this user (SO_PEERCRED)."""
+    import struct
+    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+    _pid, uid, _gid = struct.unpack('3i', credentials)
+    return uid == os.getuid()
+
+
+def peer_fd_is_me(fd):
+    """peer_is_me for a connected socket known only by its descriptor (a Qt QLocalSocket)."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, fileno=os.dup(int(fd))) as connection:
+            return peer_is_me(connection)
+    except (OSError, ValueError):
+        return False
+
+
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
@@ -167,7 +235,11 @@ def load_settings():
             raise ValueError('Settings must be a JSON object')
     except FileNotFoundError:
         data = {}
-    return DEFAULTS | data
+    settings = DEFAULTS | data
+    # A hand-edited or pasted endpoint may carry spaces or the wrong type: every reader gets the clean string.
+    endpoint = settings.get('endpoint')
+    settings['endpoint'] = endpoint.strip() if isinstance(endpoint, str) else DEFAULTS['endpoint']
+    return settings
 
 
 def playback_outputs():
@@ -245,7 +317,45 @@ def clean_model_ids(ids):
     return out
 
 
-LOOPBACK_HOSTS = ('localhost', '127.0.0.1', '::1')
+def is_loopback_host(host):
+    """True only for 127.0.0.0/8, ::1 and the name localhost when every address it resolves to is
+    one of those. Any other name or address counts as remote, even on this network."""
+    host = (host or '').strip().lower()
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    if host not in ('localhost', 'localhost.'):
+        return False
+    try:   # the name exactly as it is connected to later
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        return False
+    try:
+        return bool(addresses) and all(ipaddress.ip_address(a.split('%', 1)[0]).is_loopback for a in addresses)
+    except ValueError:
+        return False
+
+
+def endpoint_destination(url):
+    """Where recognised text sent to this endpoint goes, for the provider and the panel:
+    host, loopback (stays on this computer), encrypted (https) and problem, the reason nothing
+    may be sent there ('' when it may). A remote endpoint must use HTTPS."""
+    try:
+        parsed = urlparse(str(url or '').strip().rstrip('/'))
+        host, scheme = parsed.hostname or '', parsed.scheme.lower()
+        parsed.port   # a malformed port raises here
+    except ValueError:
+        return dict(host='', loopback=False, encrypted=False, problem='The server address is not a valid URL.')
+    loopback, encrypted = is_loopback_host(host), scheme == 'https'
+    if scheme not in ('http', 'https') or not host or '@' in parsed.netloc:
+        problem = 'The server address must be an http:// or https:// URL without credentials.'
+    elif not loopback and not encrypted:
+        problem = (f'Refusing to send recognised text to {host} over unencrypted HTTP. Use https:// for a '
+                   'remote server, or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.')
+    else:
+        problem = ''
+    return dict(host=host, loopback=loopback, encrypted=encrypted, problem=problem)
 
 
 def loopback_listeners(port, proc='/proc/net'):
@@ -291,15 +401,16 @@ class Provider:
         import httpx
         self.settings = settings
         self.kind = settings['provider']
-        self.url = settings['endpoint'].rstrip('/')
+        self.url = str(settings.get('endpoint') or '').strip().rstrip('/')   # as endpoint_destination reads it
+        # Checked before anything is sent: text (and a token) leaves this computer only over HTTPS.
+        destination = endpoint_destination(self.url)
+        if destination['problem']:
+            raise ValueError(destination['problem'])
         parsed = urlparse(self.url)
-        if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username:
-            raise ValueError('Endpoint must be an HTTP(S) URL without credentials.')
-        self.local = parsed.hostname in LOOPBACK_HOSTS
+        self.host, self.local = destination['host'], destination['loopback']
         self.port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-        if token and parsed.scheme != 'https' and not self.local:
-            raise ValueError('Use HTTPS when sending credentials to a remote provider.')
         self.client = httpx.Client(timeout=httpx.Timeout(60, connect=5),
+                                   follow_redirects=False,   # a redirect could lead off loopback or down to HTTP
                                    # Plain replies only: the byte cap counts what is kept, never a compressed stream.
                                    headers={'Accept-Encoding': 'identity'} | ({'Authorization': 'Bearer ' + token} if token else {}),
                                    trust_env=False)
@@ -330,6 +441,9 @@ class Provider:
             if self.local:
                 require_own_listener(self.port)
             with self.client.stream(method, self.url + path, **extra) as r:
+                if r.is_redirect or 300 <= r.status_code < 400:
+                    raise ValueError('The provider answered with a redirect; Maprisma Video Translator does not follow it, '
+                                     'so no text goes to another address. Enter the final server address.')
                 r.raise_for_status()
                 declared = r.headers.get('content-length', '')
                 if declared.isdigit() and int(declared) > MAX_REPLY_BYTES:

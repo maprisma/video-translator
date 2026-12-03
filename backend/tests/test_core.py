@@ -390,3 +390,141 @@ class HostileProviderTests(unittest.TestCase):
         self.assertEqual(len(clean_translation('a' * 10_000_000)), MAX_CAPTION_CHARS)
         with self.assertRaises(ValueError):
             clean_translation(['not', 'text'])
+
+    def test_redirect_is_refused_and_not_followed(self):
+        def redirect(client, stop):
+            client.sendall(b'HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.10/v1/chat/completions\r\nContent-Length: 0\r\n\r\n')
+        provider = self.serve(redirect)
+        provider.snapshot_known = True
+        with patch.object(provider.client, 'send', wraps=provider.client.send) as send:
+            with self.assertRaises(ValueError) as caught:
+                provider.translate('private microphone text', 'English')
+        self.assertIn('redirect', str(caught.exception))
+        self.assertEqual(send.call_count, 1)   # only the configured loopback address was asked
+
+
+class EndpointDestinationTests(unittest.TestCase):
+    """Recognised text stays on this computer only for a loopback endpoint; anything else is
+    remote and must use HTTPS, refused before any text is sent."""
+
+    @staticmethod
+    def resolving(*addresses):
+        import socket
+        return patch('core.socket.getaddrinfo', return_value=[
+            (socket.AF_INET6 if ':' in a else socket.AF_INET, socket.SOCK_STREAM, 6, '', (a, 0)) for a in addresses])
+
+    def test_loopback_classification(self):
+        from core import endpoint_destination
+        for url in ('http://127.0.0.1:8080', 'http://127.4.5.6:11434/', 'http://[::1]:8080/v1'):
+            with self.subTest(url=url):
+                destination = endpoint_destination(url)
+                self.assertEqual((destination['loopback'], destination['encrypted'], destination['problem']), (True, False, ''))
+        with self.resolving('127.0.0.1', '::1'):
+            self.assertTrue(endpoint_destination('http://localhost:11434')['loopback'])
+            self.assertTrue(endpoint_destination('http://LOCALHOST.:11434')['loopback'])
+        with self.resolving('127.0.0.1', '192.168.1.20'):   # a hosts file pointing localhost elsewhere
+            self.assertFalse(endpoint_destination('http://localhost:11434')['loopback'])
+        with patch('core.socket.getaddrinfo', side_effect=OSError('no resolver')):
+            self.assertFalse(endpoint_destination('http://localhost:11434')['loopback'])
+        for url in ('http://192.168.1.20:11434', 'http://0.0.0.0:8080', 'http://10.0.0.2:8080',
+                    'http://localhost.example.org:8080', 'http://[fe80::1]:8080', 'http://127.0.0.1.nip.io:8080'):
+            with self.subTest(url=url):
+                self.assertFalse(endpoint_destination(url)['loopback'])
+
+    def test_remote_destination_needs_https(self):
+        from core import endpoint_destination
+        plain = endpoint_destination('http://gpu-box.lan:11434')
+        self.assertEqual((plain['host'], plain['loopback'], plain['encrypted']), ('gpu-box.lan', False, False))
+        self.assertIn('unencrypted HTTP', plain['problem'])
+        self.assertIn('gpu-box.lan', plain['problem'])
+        tls = endpoint_destination('https://gpu-box.lan:11434/')
+        self.assertEqual(tls, dict(host='gpu-box.lan', loopback=False, encrypted=True, problem=''))
+        for bad in ('ftp://gpu-box.lan', 'https://user:pw@gpu-box.lan', 'https://:pw@gpu-box.lan', 'gpu-box.lan:8080',
+                    'http://127.0.0.1:99999', '', None):
+            with self.subTest(url=bad):
+                self.assertTrue(endpoint_destination(bad)['problem'])
+
+    def test_plain_http_to_a_remote_host_is_refused_before_anything_is_sent(self):
+        for kind in ('llama.cpp', 'Ollama', 'Online'):
+            for token in ('', 'secret'):
+                with self.subTest(kind=kind, token=bool(token)), patch('httpx.Client') as client:
+                    with self.assertRaises(ValueError) as caught:
+                        Provider(DEFAULTS | dict(provider=kind, endpoint='http://192.168.1.20:11434', model='m'), token)
+                    self.assertIn('unencrypted HTTP', str(caught.exception))
+                    client.assert_not_called()   # no connection object, so no request can exist
+
+    def test_https_remote_and_http_loopback_are_accepted(self):
+        remote = Provider(DEFAULTS | dict(provider='Ollama', endpoint='https://gpu-box.lan:11434', model='m'))
+        self.addCleanup(remote.client.close)
+        self.assertEqual((remote.host, remote.local), ('gpu-box.lan', False))
+        self.assertFalse(remote.client.follow_redirects)
+        with patch('core.subprocess.run') as run, patch.object(remote, 'request') as request:
+            remote.ensure_service()   # never starts a service for a remote server, never probes it
+        run.assert_not_called()
+        request.assert_not_called()
+        local = Provider(DEFAULTS | dict(provider='llama.cpp', endpoint='http://127.0.0.1:8080', model='m'))
+        self.addCleanup(local.client.close)
+        self.assertEqual((local.host, local.local), ('127.0.0.1', True))
+
+
+class RuntimeFolderTests(unittest.TestCase):
+    """The socket, setup status and locks never land in shared /tmp or the current folder."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+
+    def test_private_xdg_runtime_dir_is_used(self):
+        from core import runtime_dir
+        run = self.base / 'run'
+        run.mkdir(mode=0o700)
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(run)):
+            self.assertEqual(runtime_dir(self.base), run)
+
+    def test_unset_empty_open_or_linked_xdg_falls_back_to_a_private_folder(self):
+        from core import runtime_dir
+        open_run = self.base / 'open'
+        open_run.mkdir()
+        open_run.chmod(0o777)
+        real = self.base / 'real'
+        real.mkdir(mode=0o700)
+        link = self.base / 'link'
+        link.symlink_to(real)
+        expected = self.base / f'video-trans-{os.getuid()}'
+        for value in (None, '', 'relative/run', str(open_run), str(link), str(self.base / 'missing')):
+            with self.subTest(value=value), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('XDG_RUNTIME_DIR', None)
+                if value is not None:
+                    os.environ['XDG_RUNTIME_DIR'] = value
+                self.assertEqual(runtime_dir(self.base), expected)
+                self.assertEqual(expected.stat().st_mode & 0o777, 0o700)
+
+    def test_unsafe_fallback_folder_is_refused(self):
+        from core import runtime_dir
+        fallback = self.base / f'video-trans-{os.getuid()}'
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=''):
+            fallback.mkdir(mode=0o755)
+            fallback.chmod(0o755)
+            self.assertRaises(RuntimeError, runtime_dir, self.base)
+            fallback.rmdir()
+            elsewhere = self.base / 'elsewhere'
+            elsewhere.mkdir(mode=0o700)
+            fallback.symlink_to(elsewhere)
+            self.assertRaises(RuntimeError, runtime_dir, self.base)
+            fallback.unlink()
+            fallback.mkdir(mode=0o700)
+            with patch('core.os.getuid', return_value=os.getuid() + 1), patch.object(Path, 'mkdir'):
+                self.assertRaises(RuntimeError, runtime_dir, self.base)
+
+    def test_peer_credentials(self):
+        import socket
+        from core import peer_is_me, peer_fd_is_me
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        self.assertTrue(peer_is_me(left))
+        self.assertTrue(peer_fd_is_me(left.fileno()))
+        self.assertFalse(peer_fd_is_me(-1))
+        with patch('core.os.getuid', return_value=os.getuid() + 1):
+            self.assertFalse(peer_is_me(left))

@@ -31,8 +31,9 @@ List<(String, String)> get sources => [
   ('it', tr('Italian')), ('ja', tr('Japanese')), ('zh', tr('Chinese')), ('ko', tr('Korean')), ('ru', tr('Russian')), ('ar', tr('Arabic')),
 ];
 List<(String, String)> get providers => [
-  ('llama.cpp', tr('llama.cpp · local')),
-  ('Ollama', tr('Ollama · local')),
+  // No "local" in the name: where the text goes depends on the address (destinationNote).
+  ('llama.cpp', 'llama.cpp'),
+  ('Ollama', 'Ollama'),
   ('Online', tr('Online · OpenAI-compatible server')),
 ];
 const endpoints = {
@@ -161,6 +162,19 @@ List<Map> failedChecks(Json state) =>
       if (check['status'] == 'error') check];
 
 /// Backend check details can be a bare model name or language value.
+/// Where recognised text goes, from the backend's `destination` (core.endpoint_destination):
+/// a loopback address keeps it on this computer, any other host gets it only over HTTPS, and
+/// `problem` says why nothing is sent. Empty when the state has no destination.
+String destinationNote(Object? destination) {
+  if (destination is! Map) return '';
+  final host = '${destination['host'] ?? ''}';
+  final problem = '${destination['problem'] ?? ''}';
+  if (problem.isNotEmpty) return tr(problem);
+  if (destination['loopback'] == true) return trf('Recognised text stays on this computer ({0}).', [host]);
+  if (destination['encrypted'] == true) return trf('Recognised text is sent to {0} (encrypted, HTTPS).', [host]);
+  return '';
+}
+
 String checkDetail(Map check, Json settings) {
   final detail = '${check['detail'] ?? ''}';
   if (['model', 'speech_model', 'target'].any((key) => settings[key] == detail)) return detail;

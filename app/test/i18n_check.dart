@@ -45,6 +45,17 @@ void main() {
       'backend template',
     );
     check(
+      tr('Refusing to send recognised text to 10.0.0.7 over unencrypted HTTP. Use https:// for a remote server, '
+              'or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.')
+          .startsWith('Erkannter Text wird nicht unverschlüsselt per HTTP an 10.0.0.7 gesendet.'),
+      'refused endpoint template, host preserved',
+    );
+    check(
+      trf('Recognised text stays on this computer ({0}).', ['::1']) ==
+          'Erkannter Text bleibt auf diesem Computer (::1).',
+      'destination note',
+    );
+    check(
       tr('Use My Device') == 'My Device verwenden',
       'device name preserved',
     );

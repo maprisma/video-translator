@@ -5,7 +5,10 @@ import os
 import socket
 import sys
 
-path = os.path.join(os.environ['XDG_RUNTIME_DIR'], f'video-trans-{os.getuid()}.sock')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'backend'))
+from bridge import socket_path   # the checked private runtime folder, as the real controller
+
+path = socket_path()
 text_color = sys.argv[1] if len(sys.argv) > 1 else 'auto'
 view = dict(open=True, text='Der schnelle braune Fuchs springt über den faulen Hund.\n\n'
             'Untertitel erscheinen hier, über jedem Video.', status='Listening', caption_received=True,

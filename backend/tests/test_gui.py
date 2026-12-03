@@ -293,6 +293,7 @@ class WindowTests(WindowFixture):
         state = self.window.snapshot()
         self.assertTrue(state['key_ready'])
         self.assertNotIn('private-online-token', json.dumps(state))
+        self.assertEqual(state['destination']['loopback'], state['settings']['endpoint'].startswith('http://127.0.0.1'))
 
     def test_overlay_appearance_change_keeps_unsaved_authentication(self):
         self.window.token.setText('private-online-token')

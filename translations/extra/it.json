@@ -123,7 +123,6 @@
   "No suitable local text model found. Download an instruction/translation model first.": "Nessun modello di testo locale adatto trovato. Scarica prima un modello di istruzioni/traduzione.",
   "Noise suppression": "Riduzione del rumore",
   "Not ready yet": "Non ancora pronto",
-  "Ollama · local": "Ollama · locale",
   "Online endpoint configured; verified by the first translation": "Endpoint online configurato; verificato alla prima traduzione",
   "Online · OpenAI-compatible server": "Online · server compatibile con OpenAI",
   "Online · translation request succeeded": "Online · richiesta di traduzione riuscita",
@@ -222,7 +221,6 @@
   "Turkish": "Turco",
   "Ukrainian": "Ucraino",
   "Unknown audio input type": "Tipo di ingresso audio sconosciuto",
-  "Use HTTPS when sending credentials to a remote provider.": "Usa HTTPS per inviare credenziali a un fornitore remoto.",
   "Use Whisper small instead (480 MB)": "Usa invece Whisper small (480 MB)",
   "Use {0}": "Usa {0}",
   "Use {0} instead": "Usa invece {0}",
@@ -235,7 +233,6 @@
   "Worker failed to start. Press Set up now in the Maprisma Video Translator panel menu.": "Il processo non si è avviato. Premi Configura ora nel menu del pannello di Maprisma Video Translator.",
   "Yellow": "Giallo",
   "a private Python runtime with Whisper (about 300 MB)": "un ambiente Python privato con Whisper (circa 300 MB)",
-  "llama.cpp · local": "llama.cpp · locale",
   "see setup.sh output": "vedi l'output di setup.sh",
   "the system packages {0}": "i pacchetti di sistema {0}",
   "your online provider": "il tuo fornitore online",
@@ -250,5 +247,12 @@
   "{0} · reachable": "{0} · raggiungibile",
   "{0} · ready": "{0} · pronto",
   "{0} · verified by the first translation": "{0} · verificato alla prima traduzione",
-  "{0} · worker stopped": "{0} · processo fermato"
+  "{0} · worker stopped": "{0} · processo fermato",
+  "Recognised text stays on this computer ({0}).": "Il testo riconosciuto resta su questo computer ({0}).",
+  "Recognised text is sent to {0} (encrypted, HTTPS).": "Il testo riconosciuto viene inviato a {0} (cifrato, HTTPS).",
+  "The server address is not a valid URL.": "L'indirizzo del server non è un URL valido.",
+  "The server address must be an http:// or https:// URL without credentials.": "L'indirizzo del server deve essere un URL http:// o https:// senza credenziali.",
+  "Refusing to send recognised text to {0} over unencrypted HTTP. Use https:// for a remote server, or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.": "Il testo riconosciuto non viene inviato a {0} tramite HTTP non cifrato. Usa https:// per un server remoto, o un indirizzo di loopback (127.0.0.1, ::1, localhost) per uno su questo computer.",
+  "Edit the server address…": "Modifica l'indirizzo del server…",
+  "The provider answered with a redirect; Maprisma Video Translator does not follow it, so no text goes to another address. Enter the final server address.": "Il fornitore ha risposto con un reindirizzamento; Maprisma Video Translator non lo segue, così nessun testo va a un altro indirizzo. Inserisci l'indirizzo finale del server."
 }

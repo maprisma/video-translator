@@ -51,7 +51,9 @@ For live verification: check login autostart, all three mouse buttons, menu sett
 
 ## Privacy
 
-- Audio stays on your computer. Only recognised text goes to the translation server.
+- Audio stays on your computer. Only recognised text goes to the translation server. The **Translation server** section says where: *Recognised text stays on this computer* only for a loopback address (`127.0.0.0/8`, `::1`, or `localhost` when it resolves only to those), otherwise *Recognised text is sent to <host> (encrypted, HTTPS)*. Any other address, also a llama.cpp or Ollama server on your network, must use `https://`: a remote `http://` address, a URL with credentials or an invalid port is refused before anything is sent, and redirects are never followed.
+- Before any request to a loopback address (also the setup check), the backend checks in `/proc/net/tcp{,6}` that the port's listener runs as your account; a port held by another account is a failed setup step and gets nothing.
+- The controller socket and the locks live in `$XDG_RUNTIME_DIR` only when it is a real folder of yours that no one else can write to (and every folder above it is closed to other accounts); otherwise in `/tmp/video-trans-<uid>/` (`0700`, checked to be yours), never directly in shared `/tmp`. The applet, tray, caption window and backend clients check that the socket's other end runs as your account (`SO_PEERCRED`) before sending anything.
 - **Automatic caption colour** samples the screen. Every 2 seconds, while the captions are open and Automatic is selected, the caption helper runs `grim` on the 60-pixel strip just above the captions, scaled to 5 % and held in memory. It sends only the mean brightness to the controller. Choose any other caption colour to stop this. KDE uses the fallback described above and does not sample the screen.
 - The controller runs only while it is needed. If the caption helper stops polling (applet removed), the controller stops capturing within 10 seconds.
 

@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maprisma_video_translator/bridge.dart';
+import 'package:maprisma_video_translator/i18n.dart';
 
 void main() {
   test('bridge script path', () {
@@ -13,6 +14,22 @@ void main() {
     expect(parseBridgeOutput('noise\n{"status": "Ready"}\n'), {'status': 'Ready'});
     expect(parseBridgeOutput('not json').containsKey('error'), isTrue);
     expect(parseBridgeOutput('[1]').containsKey('error'), isTrue);
+  });
+
+  test('destination note: loopback stays here, remote only over HTTPS, a problem is shown as is', () {
+    final language = interfaceLanguage;
+    interfaceLanguage = 'en';
+    addTearDown(() => interfaceLanguage = language);
+    expect(destinationNote(null), '');
+    expect(destinationNote({'host': '127.0.0.1', 'loopback': true, 'encrypted': false, 'problem': ''}),
+        'Recognised text stays on this computer (127.0.0.1).');
+    expect(destinationNote({'host': 'api.example.com', 'loopback': false, 'encrypted': true, 'problem': ''}),
+        'Recognised text is sent to api.example.com (encrypted, HTTPS).');
+    const refused = 'Refusing to send recognised text to 192.168.1.5 over unencrypted HTTP. Use https:// for a '
+        'remote server, or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.';
+    expect(destinationNote({'host': '192.168.1.5', 'loopback': false, 'encrypted': false, 'problem': refused}), refused);
+    expect(destinationNote({'host': 'x', 'loopback': false, 'encrypted': false, 'problem': ''}), '');
+    expect(providers.map((p) => p.$2).take(2), ['llama.cpp', 'Ollama']);
   });
 
   test('fix requests', () {

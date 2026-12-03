@@ -468,7 +468,10 @@ class _TranslatorPageState extends State<TranslatorPage> {
       key: _serverKey,
       child: PrefGroup(
         title: tr('Translation server'),
-        description: tr('Only recognised text is sent to it, never audio. Online providers may charge your account.'),
+        description: [
+          destinationNote(_state['destination']),
+          tr('Only recognised text is sent to it, never audio. Online providers may charge your account.'),
+        ].where((line) => line.isNotEmpty).join('\n'),
         children: [
           _entry(tr('Server address'), _endpoint, _endpointFocus, () => _configure({'endpoint': _endpoint.text.trim()})),
           _entry(tr('Model ID'), _modelId, _modelFocus, () => _configure({'model': _modelId.text.trim()})),

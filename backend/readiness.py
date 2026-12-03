@@ -18,7 +18,8 @@ import tempfile
 import time
 from urllib.parse import urlparse
 
-from core import save_json
+from core import endpoint_destination, require_own_listener, save_json
+import core
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'video-trans'
@@ -38,7 +39,7 @@ ENDPOINTS = {'llama.cpp': 'http://127.0.0.1:8080', 'Ollama': 'http://127.0.0.1:1
 
 
 def runtime_dir():
-    return Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp'))
+    return core.runtime_dir()   # a private folder of this user, never shared /tmp or the cwd
 
 
 def status_path():
@@ -124,10 +125,22 @@ def whisper_cached(model):
 
 
 def loopback(url):
+    return endpoint_destination(url)['loopback']
+
+
+def foreign_listener(url):
+    """Why a loopback endpoint must not be probed or used: another account listens on its port
+    ('' when the port is free, ours, or the endpoint is not loopback)."""
+    if not loopback(url):
+        return ''
     try:
-        return urlparse(url).hostname in ('localhost', '127.0.0.1', '::1')
-    except ValueError:
-        return False
+        parsed = urlparse(url.strip())
+        require_own_listener(parsed.port or (443 if parsed.scheme == 'https' else 80))
+    except PermissionError as exc:
+        return str(exc)
+    except (ConnectionError, ValueError):
+        return ''
+    return ''
 
 
 def answers(url, path, timeout=0.5):
@@ -139,9 +152,16 @@ def answers(url, path, timeout=0.5):
     """
     if not loopback(url):
         return False
-    parsed = urlparse(url)
-    port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-    if parsed.scheme != 'http':
+    try:
+        parsed = urlparse(str(url or '').strip())
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    except ValueError:   # an invalid port never breaks the readiness check
+        return False
+    if parsed.scheme != 'http' or not parsed.hostname:
+        return False
+    try:   # like every provider request: only a listener of this user gets the probe
+        require_own_listener(port)
+    except (ConnectionError, PermissionError):
         return False
     deadline = time.monotonic() + timeout
     try:
@@ -173,7 +193,10 @@ def user_service(unit):
 
 
 def local_available(kind, url):
-    """The provider answers now, or Maprisma Video Translator can start it on Start."""
+    """The provider answers now, or Maprisma Video Translator can start it on Start; never when another
+    account holds its port (its service could not get that port, and the text would go there)."""
+    if foreign_listener(url):
+        return False
     if kind == 'Ollama':
         return answers(url, '/api/tags') or user_service('ollama.service') or bool(shutil.which('ollama'))
     return answers(url, '/health') or user_service('llama-server.service')
@@ -249,8 +272,13 @@ def provider_step(settings, key_ready):
     kind, url = settings.get('provider', 'llama.cpp'), settings.get('endpoint', '')
     online = dict(label='Connect an online provider…', panel='provider',
                   settings=dict(provider='Online', endpoint=ENDPOINTS['Online'], model=''))
+    destination = endpoint_destination(url)
+    problem = destination['problem'] or foreign_listener(url)
+    if problem:   # never "ready", never "Use … instead": change the address or free the port
+        return step('provider', 'Translation provider', problem,
+                    [dict(label='Edit the server address…', panel='provider')])
     if kind == 'Online':
-        if key_ready or loopback(url):
+        if key_ready or destination['loopback']:
             return step('provider', 'Translation provider')
         return step('provider', 'Translation provider',
                     'Enter the API key or bearer token for ' + (url or 'your online provider') + '.',
@@ -293,15 +321,36 @@ def steps(state):
     return result
 
 
-def setup_status():
+STATUS_LIMIT = 64 * 1024
+
+
+def read_status():
+    """The setup status file: a regular file of this user, opened without following a link or
+    blocking on a FIFO, read up to STATUS_LIMIT bytes; None for anything else."""
     try:
-        data = json.loads(status_path().read_text())
+        fd = os.open(str(status_path()), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, RuntimeError):
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > STATUS_LIMIT:
+            return None
+        data = os.read(fd, STATUS_LIMIT + 1)
+        return None if len(data) > STATUS_LIMIT else json.loads(data)
     except (OSError, ValueError):
-        return dict(busy=False, phase='', message='')
+        return None
+    finally:
+        os.close(fd)
+
+
+def setup_status():
+    data = read_status()
     if not isinstance(data, dict):
         return dict(busy=False, phase='', message='')
     # A crashed setup leaves busy=true behind; trust it only while its process lives.
-    if data.get('busy') and not Path(f"/proc/{int(data.get('pid', 0))}").exists():
+    pid = data.get('pid')
+    alive = isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31 and Path(f'/proc/{pid}').exists()
+    if data.get('busy') and not alive:
         data.update(busy=False, phase='error', message='Setup stopped unexpectedly. Try again.')
     return dict(busy=bool(data.get('busy')), phase=str(data.get('phase', '')), message=str(data.get('message', '')))
 
