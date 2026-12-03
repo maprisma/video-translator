@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import 'desktop_look.dart';
 import 'i18n.dart';
+import 'private_files.dart';
 import 'skin.dart';
 
 /// The app's folder in the pictures folder, and its pictures' name.
@@ -73,7 +74,7 @@ void saveLook({bool? screenshotKey, String? corners, String? skin, File? file}) 
     if (normalizeSkin(skin) == 'native') { settings.remove(skinKey); } else { settings[skinKey] = skin; }
   }
   target.parent.createSync(recursive: true);
-  writeFileAtomically(target, jsonEncode(settings));
+  replaceFileAtomically(target, jsonEncode(settings));
   look.value = LookSettings.fromJson(settings);
 }
 

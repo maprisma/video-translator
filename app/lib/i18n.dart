@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
+import 'private_files.dart';
 import 'translations.g.dart';
 
 const languageNames = {
@@ -59,37 +59,8 @@ void setInterfaceLanguage(String value, {File? settingsFile}) {
         .cast<String, dynamic>();
   } catch (_) {}
   settings['language'] = value;
-  writeFileAtomically(file, jsonEncode(settings));
+  replaceFileAtomically(file, jsonEncode(settings));
   interfaceLanguage = value;
-}
-
-final _temporaryNames = Random.secure();
-
-/// Writes [text] to [target] through a fresh temporary file next to it, created exclusively
-/// (O_EXCL: never an existing file or link, never a name another writer such as the panel
-/// applet uses at the same moment), then renamed into place.
-void writeFileAtomically(File target, String text) {
-  for (var attempt = 0;; attempt++) {
-    final temporary = File('${target.path}.$pid-${_temporaryNames.nextInt(1 << 32)}.tmp');
-    try {
-      temporary.createSync(exclusive: true);
-    } on FileSystemException {
-      if (attempt < 8) continue;
-      rethrow;
-    }
-    try {
-      temporary.writeAsStringSync(text, flush: true);
-      temporary.renameSync(target.path);
-    } on Object {
-      try {
-        temporary.deleteSync();
-      } on Object {
-        // already gone
-      }
-      rethrow;
-    }
-    return;
-  }
 }
 
 String tr(String english) {
