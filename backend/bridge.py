@@ -33,7 +33,7 @@ def request(payload):
 
 
 def offline_state():
-    from core import load_settings, audio_devices, CONFIG, text_color_options, endpoint_destination
+    from core import load_settings, load_tokens, audio_devices, text_color_options, endpoint_destination
     settings = load_settings()
     try:
         outputs = audio_devices(settings['audio_input'])
@@ -41,11 +41,7 @@ def offline_state():
     except Exception:
         outputs = []
         status = 'Audio device discovery unavailable'
-    tokens = {}
-    try:
-        tokens = json.loads((CONFIG / 'credentials.json').read_text())
-    except (OSError, ValueError):
-        pass
+    tokens = load_tokens()
     key = settings['provider'] + ' ' + settings['endpoint'].strip().rstrip('/')
     return dict(settings=settings, models=[], outputs=outputs, checks=[], running=False, starting=False, downloading=False, stopping=False,
                 overlay=False, status=status, key_ready=bool(tokens.get(key)), remember_token=bool(tokens.get(key)),

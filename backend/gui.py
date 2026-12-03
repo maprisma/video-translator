@@ -1,10 +1,14 @@
 """Maprisma Video Translator caption controller: captions with adjustable expiry, provider settings and the
 worker. Its Qt window stays hidden on COSMIC, where the caption helper draws the captions on an
 overlay layer and the panel applet and the Maprisma Video Translator window show the controls."""
+import collections
+import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import signal
+import stat
 import sys
 import time
 
@@ -15,8 +19,24 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QScrollArea,
     QPushButton, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from core import (CONFIG, LANGUAGES, endpoint_destination, peer_fd_is_me, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
+from core import (CONFIG, LANGUAGES, endpoint_destination, load_tokens, peer_fd_is_me, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
                   save_json, text_color_options, valid_text_color)
+
+# The worker runs in its own transient systemd scope (cgroup): ffmpeg, a model download and
+# an owned `ollama serve` belong to it whatever they do to their process group, and
+# `systemctl --user stop` of the scope ends and waits for all of them.
+STOP_GRACE_MS = 20000       # Stop/Close: time for the worker to release models and services itself
+SCOPE_STOP_TIMEOUT = '5s'   # then the scope is stopped: TERM to every process, KILL after 5 s
+START_DEADLINE_MS = (3600 + 600) * 1000   # download (1 h) + model load and provider
+PROVIDER_DEADLINE_MS = 180 * 1000          # Refresh models / Auto-select (service start + requests)
+OWNED_SERVICES = ('llama-server.service', 'ollama.service')
+# Stops the given units and succeeds only once systemd itself reports each of them
+# inactive or failed; an unreachable service manager or any other state counts as not done.
+END_UNITS = ('systemctl --user stop -- "$@" 2>/dev/null; '
+             'for unit; do state=$(systemctl --user is-active -- "$unit" 2>/dev/null); '
+             'case "$state" in inactive|failed) ;; *) exit 1 ;; esac; done; exit 0')
+CLEANUP_DEADLINE_MS = 90000   # one stop-and-confirm attempt
+CLEANUP_ATTEMPTS = 5
 
 
 class ResizeGrip(QWidget):
@@ -80,6 +100,24 @@ class Window(QMainWindow):
         self.process.readyReadStandardError.connect(lambda: self.process.readAllStandardError())
         self.process.finished.connect(self.finished)
         self.process.errorOccurred.connect(self.worker_error)
+        self.worker_scope = None
+        self.owned_services = []  # provider services the worker started, until confirmed stopped
+        self.forced_stop = False
+        self.deadline = QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(self.deadline_passed)
+        self.boundary = QTimer(self)
+        self.boundary.setSingleShot(True)
+        self.boundary.timeout.connect(self.force_stop)
+        # Ends the worker's scope and the provider service it started; a new worker (or
+        # quitting) waits until this has confirmed that nothing of the old one is left.
+        self.cleanup = QProcess(self)
+        self.cleanup.finished.connect(self.cleanup_finished)
+        self.cleanup_attempts = 0
+        self.cleanup_timer = QTimer(self)
+        self.cleanup_timer.setSingleShot(True)
+        self.cleanup_timer.timeout.connect(lambda: self.cleanup.kill() if self.cleanup.state() != QProcess.NotRunning else None)
+        self.provider_requests = collections.deque()  # start times of pending provider requests
         layout = QVBoxLayout()
         wrapper = QWidget()
         wrapper.setObjectName('videoTransSurface')
@@ -150,11 +188,7 @@ class Window(QMainWindow):
         self.token.setEchoMode(QLineEdit.Password)
         self.token.setPlaceholderText('API key or bearer access token')
         self.remember = QCheckBox('Save token locally (owner-only file)')
-        try:
-            tokens = json.loads((CONFIG / 'credentials.json').read_text())
-        except FileNotFoundError:
-            tokens = {}
-        self.tokens = tokens
+        self.tokens = load_tokens()   # a broken credentials.json counts as no saved key
         self.load_token()
         self.target = QComboBox()
         self.target.setEditable(True)
@@ -369,16 +403,32 @@ class Window(QMainWindow):
     def send(self, action):
         if self.stopping:
             return False
+        if self.process.state() == QProcess.NotRunning and (self.worker_scope or self.owned_services):
+            # The previous worker's processes or service are not confirmed gone yet.
+            self.end_worker_units()
+            self.set_status('Still ending the previous speech worker · try again in a moment.')
+            return False
         if action in ('start', 'models', 'suggest'):
             self.last_error = ''
         if self.process.state() == QProcess.NotRunning:
             self.buffer.clear()
-            self.process.start(sys.executable, ['-u', str(Path(__file__).with_name('backend.py'))])
+            self.forced_stop = False
+            self.worker_scope = 'video-trans-worker-' + os.urandom(8).hex() + '.scope'
+            self.process.start('systemd-run', ['--user', '--scope', '--quiet', '--collect',
+                                               '--unit=' + self.worker_scope, '-p', 'TimeoutStopSec=' + SCOPE_STOP_TIMEOUT,
+                                               '--', sys.executable, '-u', str(Path(__file__).with_name('backend.py'))])
             if not self.process.waitForStarted(3000):
+                self.worker_scope = None
                 self.set_status('Worker failed to start. Press Set up now in the Maprisma Video Translator panel menu.')
                 return False
         data = dict(action=action, settings=self.current_settings(), token=self.token.text())
         self.process.write((json.dumps(data) + '\n').encode())
+        if action in ('models', 'suggest') and not self.starting and not self.downloading:
+            # These may start a provider service; the deadline covers the newest of them.
+            # The deadline always runs for the oldest pending one.
+            self.provider_requests.append(time.monotonic())
+            if not self.deadline.isActive():
+                self.deadline.start(PROVIDER_DEADLINE_MS)
         return True
 
     def worker_error(self, error):
@@ -427,6 +477,8 @@ class Window(QMainWindow):
         self.tabs.setCurrentIndex(0)
         if self.send('start') is False:
             self.worker_error(QProcess.FailedToStart)
+        else:
+            self.deadline.start(START_DEADLINE_MS)
 
     def stop_capture(self):
         if self.process.state() != QProcess.NotRunning:
@@ -435,6 +487,72 @@ class Window(QMainWindow):
             self.stopping = True
             self.start.setEnabled(False)
             self.stop.setEnabled(False)
+            self.deadline.stop()
+            if not self.boundary.isActive():
+                self.boundary.start(STOP_GRACE_MS)
+
+    def provider_answered(self):
+        if self.provider_requests and not self.starting and not self.downloading:
+            self.provider_requests.popleft()
+            if not self.provider_requests:
+                self.deadline.stop()
+            else:
+                left = PROVIDER_DEADLINE_MS - int((time.monotonic() - self.provider_requests[0]) * 1000)
+                self.deadline.start(max(0, left))
+
+    def deadline_passed(self):
+        # Startup or a download that does not finish in time is stopped like Stop.
+        self.last_error = ('Startup took too long and was stopped' if self.starting else
+                           'Download took too long and was stopped' if self.downloading else
+                           'The provider did not answer in time and the worker was stopped')
+        self.stop_capture()
+
+    def worker_units(self):
+        units = []
+        if self.worker_scope and re.fullmatch(r'video-trans-worker-[0-9a-f]{16}\.scope', self.worker_scope):
+            units.append(self.worker_scope)
+        units += [unit for unit in self.owned_services if unit in OWNED_SERVICES]
+        return units
+
+    def end_worker_units(self):
+        """Stops every process left in the worker's scope (TERM, KILL after 5 s) and the
+        provider service it started, then checks that none of them is still active."""
+        units = self.worker_units()
+        if not units:
+            self.worker_scope, self.owned_services = None, []
+            return
+        if self.cleanup.state() == QProcess.NotRunning:
+            self.cleanup_attempts += 1
+            self.cleanup.start('sh', ['-c', END_UNITS, 'sh', *units])
+            self.cleanup_timer.start(CLEANUP_DEADLINE_MS)
+
+    def cleanup_finished(self, code, status):
+        self.cleanup_timer.stop()
+        if code == 0 and status == QProcess.NormalExit:
+            self.worker_scope, self.owned_services = None, []
+            self.cleanup_attempts = 0
+            if self.closing:
+                QApplication.instance().quit()
+            return
+        units = ' and '.join(self.worker_units())
+        if self.cleanup_attempts < CLEANUP_ATTEMPTS:
+            self.set_status('Could not confirm that the previous speech worker stopped · retrying…')
+            QTimer.singleShot(2000, self, self.end_worker_units)
+            return
+        # Bounded: report it and keep ownership, so no new worker starts next to it.
+        self.cleanup_attempts = 0
+        self.last_error = f'Could not stop {units}; check systemctl --user status. Start retries it.'
+        self.set_status(self.last_error)
+        if self.closing:
+            QApplication.instance().quit()
+
+    def force_stop(self):
+        """The final boundary of Stop/Close: the worker did not exit by itself."""
+        if self.process.state() == QProcess.NotRunning:
+            return
+        self.forced_stop = True
+        self.set_status('Worker did not stop in time · ending it…')
+        self.end_worker_units()
 
     def download_whisper(self):
         if self.running or self.stopping or self.downloading:
@@ -444,6 +562,8 @@ class Window(QMainWindow):
         self.set_status('Downloading/checking Whisper ' + self.speech_model.currentText() + '…')
         if self.send('download') is False:
             self.downloading = False
+        else:
+            self.deadline.start(START_DEADLINE_MS)
 
     def toggle_compact(self):
         compact = self.tabs.isTabVisible(1)
@@ -468,16 +588,23 @@ class Window(QMainWindow):
                     self.checks = [row if item['id'] == row['id'] else item for item in self.checks]
                 else:
                     self.checks.append(row)
+            elif kind == 'owned_service':
+                # Every one is kept until a cleanup confirms it stopped, also across provider switches.
+                if event.get('unit') in OWNED_SERVICES and event['unit'] not in self.owned_services:
+                    self.owned_services.append(event['unit'])
             elif kind == 'downloaded':
                 self.downloading = False
+                self.deadline.stop()
                 self.set_status('Whisper ' + event['model'] + ' downloaded and ready. Press Start to translate.')
             elif kind == 'started':
                 self.starting = False
+                self.deadline.stop()
                 self.set_status('Listening · waiting for speech from the selected audio device…')
             elif kind in ('error', 'status'):
                 self.set_status(event['message'])
                 if kind == 'error':
                     self.last_error = event['message']
+                    self.provider_answered()
             elif kind == 'outputs':
                 selected = self.output.currentData() or self.settings.get('output')
                 self.output.clear()
@@ -487,6 +614,7 @@ class Window(QMainWindow):
                 if index >= 0:
                     self.output.setCurrentIndex(index)
             elif kind == 'models':
+                self.provider_answered()
                 self.models = clean_model_ids(event['models'])
                 selected = self.model.currentText()
                 self.model.clear()
@@ -494,6 +622,7 @@ class Window(QMainWindow):
                 if selected:
                     self.model.setCurrentText(selected)
             elif kind == 'suggestion':
+                self.provider_answered()
                 self.models = clean_model_ids(event['models'])
                 self.provider.setCurrentText(event['provider'])
                 self.endpoint.setText(event['endpoint'])
@@ -512,6 +641,11 @@ class Window(QMainWindow):
                 self.set_status('Listening · detected ' + event['language'] + ' → ' + self.target.currentText())
 
     def finished(self, code, status):
+        self.deadline.stop()
+        self.provider_requests.clear()
+        self.boundary.stop()
+        # Whatever the worker left (normally nothing): its scope and the service it started.
+        self.end_worker_units()
         if self.starting and not self.closing:
             for item in self.checks:
                 if item['status'] == 'checking':
@@ -525,7 +659,8 @@ class Window(QMainWindow):
         self.settings_widget.setEnabled(True)
         if self.closing:
             self.close()
-            QApplication.instance().quit()
+            if not self.worker_units():
+                QApplication.instance().quit()  # otherwise cleanup_finished quits once confirmed
         elif code != 0:
             self.set_status('Worker exited unexpectedly. Check provider configuration and restart.')
         elif self.last_error:
@@ -544,7 +679,9 @@ class Window(QMainWindow):
             event.ignore()
         else:
             event.accept()
-            if self.closing:
+            if self.worker_units():
+                self.end_worker_units()  # cleanup_finished quits once nothing is left
+            elif self.closing:
                 QApplication.instance().quit()
 
     def track_overlay(self, request):
@@ -688,6 +825,34 @@ class Window(QMainWindow):
         return self.snapshot()
 
 
+MAX_REQUEST = 65536   # bytes of one request line on the controller socket
+
+
+def start_lock(wait=5.0):
+    """Lets one controller start at a time: it checks for a running controller and binds the
+    socket while holding this lock, so a second start never removes a first one's fresh
+    socket. Returns the descriptor; closing it releases the lock."""
+    from core import runtime_dir
+    path = runtime_dir() / f'video-trans-controller-{os.getuid()}.lock'
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError('Refusing a controller lock that is not a private regular file.')
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise RuntimeError('Another caption controller is starting; try again.') from None
+                time.sleep(0.05)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def main():
     # A hidden controller: no window on the desktop, so no compositor connection either.
     os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -707,24 +872,32 @@ def main():
     # Per-user local socket: activating twice raises the existing window.
     from bridge import socket_path
     name = socket_path()
-    socket = QLocalSocket()
-    socket.connectToServer(name)
-    if socket.waitForConnected(300):
-        if not peer_fd_is_me(socket.socketDescriptor()):
-            raise RuntimeError('The Maprisma Video Translator socket belongs to another user account; refusing to use it.')
-        socket.write(b'{"action":"state"}\n' if '--controller' in sys.argv else b'{"action":"show"}\n')
-        socket.waitForBytesWritten(300)
-        return 0
-    QLocalServer.removeServer(name)
-    server = QLocalServer()
-    server.setSocketOptions(QLocalServer.UserAccessOption)
-    if not server.listen(name):
-        raise RuntimeError('Could not create Maprisma Video Translator activation socket')
+    lock = start_lock()
+    try:
+        socket = QLocalSocket()
+        socket.connectToServer(name)
+        if socket.waitForConnected(300):
+            if not peer_fd_is_me(socket.socketDescriptor()):
+                raise RuntimeError('The Maprisma Video Translator socket belongs to another user account; refusing to use it.')
+            socket.write(b'{"action":"state"}\n' if '--controller' in sys.argv else b'{"action":"show"}\n')
+            socket.waitForBytesWritten(300)
+            return 0
+        QLocalServer.removeServer(name)
+        server = QLocalServer()
+        server.setSocketOptions(QLocalServer.UserAccessOption)
+        if not server.listen(name):
+            raise RuntimeError('Could not create Maprisma Video Translator activation socket')
+    finally:
+        os.close(lock)   # bound (or another controller answers): the next start finds it
     window = Window()
     connections = set()
     def activate():
         connection = server.nextPendingConnection()
         if not connection:
+            return
+        if not peer_fd_is_me(connection.socketDescriptor()):
+            connection.abort()   # the folder and 0700 socket already keep others out; checked anyway
+            connection.deleteLater()
             return
         connections.add(connection)
         data = bytearray()
@@ -735,6 +908,9 @@ def main():
             while b'\n' in data:
                 line, _, rest = bytes(data).partition(b'\n')
                 data[:] = rest
+                if len(line) > MAX_REQUEST:   # never parsed
+                    connection.disconnectFromServer()
+                    return
                 keep = False
                 try:
                     request = json.loads(line)
@@ -747,7 +923,7 @@ def main():
                 if not keep:
                     connection.disconnectFromServer()
                     return
-            if len(data) > 65536:
+            if len(data) > MAX_REQUEST:
                 connection.disconnectFromServer()
         connection.readyRead.connect(receive)
         connection.disconnected.connect(lambda: connections.discard(connection))

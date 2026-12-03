@@ -528,3 +528,38 @@ class RuntimeFolderTests(unittest.TestCase):
         self.assertFalse(peer_fd_is_me(-1))
         with patch('core.os.getuid', return_value=os.getuid() + 1):
             self.assertFalse(peer_is_me(left))
+
+
+class LowFixTests(unittest.TestCase):
+    def test_port_zero_is_not_a_server_address(self):
+        from core import endpoint_destination
+        for url in ('http://127.0.0.1:0', 'https://example.org:0/v1'):
+            self.assertEqual(endpoint_destination(url)['problem'], 'The server address is not a valid URL.')
+        with self.assertRaises(ValueError):
+            Provider(DEFAULTS | dict(provider='llama.cpp', endpoint='http://127.0.0.1:0'), '')
+
+    def test_double_slash_runtime_folder_check_ends(self):
+        import core
+        root = os.environ.get('XDG_RUNTIME_DIR') or ''
+        if not core._private_runtime(root):
+            self.skipTest('no private XDG_RUNTIME_DIR here')
+        self.assertEqual(core._private_runtime('/' + root), Path('/' + os.path.normpath(root)))
+
+    def test_peer_credentials_unpack_unsigned_ids(self):
+        from core import peer_is_me
+        credentials = (1234).to_bytes(4, 'little', signed=True) + (2 ** 31 + 5).to_bytes(4, 'little') + (0).to_bytes(4, 'little')
+        connection = Mock(getsockopt=Mock(return_value=credentials))
+        with patch('core.os.getuid', return_value=2 ** 31 + 5):
+            self.assertTrue(peer_is_me(connection))
+
+    def test_broken_credentials_count_as_no_saved_key(self):
+        import core
+        with tempfile.TemporaryDirectory() as directory, patch.object(core, 'CONFIG', Path(directory)):
+            path = Path(directory) / 'credentials.json'
+            self.assertEqual(core.load_tokens(), {})
+            for text in ('not json', '[1, 2]', '"text"', 'null'):
+                path.write_text(text)
+                self.assertEqual(core.load_tokens(), {})
+            path.write_text(json.dumps({'Online https://api.example': 'secret', 'odd': 3}))
+            self.assertEqual(core.load_tokens(), {'Online https://api.example': 'secret'})
+

@@ -81,9 +81,7 @@ pub fn save_interface(key: &str, value: Value) -> std::io::Result<()> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, settings.to_string())?;
-    std::fs::rename(&temporary, &path)
+    crate::write_atomically(&path, settings.to_string().as_bytes())
 }
 pub fn language() -> String {
     let selected = std::fs::read_to_string(settings_path())

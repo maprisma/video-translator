@@ -5,9 +5,11 @@ check is local and quick (files, pactl, systemctl, loopback HTTP); remote endpoi
 are never contacted here.
 """
 import fcntl
+import hashlib
 import json
 import os
 import re
+import selectors
 import socket
 from pathlib import Path
 import shutil
@@ -20,6 +22,7 @@ from urllib.parse import urlparse
 
 from core import endpoint_destination, require_own_listener, save_json
 import core
+import whisper_store
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'video-trans'
@@ -27,13 +30,8 @@ RUNTIME_PYTHON = DATA / 'runtime/bin/python'
 # Command → Arch package. Setup installs the missing ones through pkexec on Arch-based systems.
 # grim: the caption helper measures the video's brightness for the automatic caption colour.
 PACKAGES = {'ffmpeg': 'ffmpeg', 'pactl': 'libpulse', 'uv': 'uv', 'grim': 'grim'}
-# faster-whisper model name → (Hugging Face repository, download size).
-WHISPER = {'tiny': ('Systran/faster-whisper-tiny', '75 MB'),
-           'base': ('Systran/faster-whisper-base', '145 MB'),
-           'small': ('Systran/faster-whisper-small', '480 MB'),
-           'medium': ('Systran/faster-whisper-medium', '1.5 GB'),
-           'large-v3': ('Systran/faster-whisper-large-v3', '3 GB'),
-           'turbo': ('mobiuslabsgmbh/faster-whisper-large-v3-turbo', '1.6 GB')}
+# Offered Whisper models (repository, size, pinned commit, file hashes): whisper_store.py.
+WHISPER = whisper_store.MODELS
 ENDPOINTS = {'llama.cpp': 'http://127.0.0.1:8080', 'Ollama': 'http://127.0.0.1:11434',
              'Online': 'https://api.openai.com/v1'}
 
@@ -92,7 +90,14 @@ def missing_packages():
 
 
 def runtime_ready():
-    return RUNTIME_PYTHON.is_file() and os.access(RUNTIME_PYTHON, os.X_OK)
+    """The runtime exists and was built from the current requirements.lock (setup.sh)."""
+    if not (RUNTIME_PYTHON.is_file() and os.access(RUNTIME_PYTHON, os.X_OK)):
+        return False
+    try:
+        record = (DATA / 'runtime/.verified-lock').read_text().strip()
+        return record == hashlib.sha256((ROOT / 'requirements.lock').read_bytes()).hexdigest()
+    except OSError:
+        return False
 
 
 def shortcuts_installed():
@@ -112,20 +117,17 @@ def install_shortcuts():
 
 
 def whisper_cached(model):
-    """True when faster-whisper finds the model offline; unknown names count as present."""
+    """True when the pinned model is in the verified private store; other names (a local
+    model folder) are checked when Start loads them."""
     if model not in WHISPER:
         return True
-    hub = os.environ.get('HF_HUB_CACHE') or str(Path(os.environ.get('HF_HOME') or
-          Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'huggingface') / 'hub')
-    snapshots = Path(hub) / ('models--' + WHISPER[model][0].replace('/', '--')) / 'snapshots'
-    try:
-        return any((snapshot / 'model.bin').is_file() for snapshot in snapshots.iterdir())
-    except OSError:
-        return False
+    return whisper_store.verified(model)
 
 
 def loopback(url):
-    return endpoint_destination(url)['loopback']
+    """A usable loopback endpoint: loopback and not refused (credentials, bad port…)."""
+    destination = endpoint_destination(url)
+    return destination['loopback'] and not destination['problem']
 
 
 def foreign_listener(url):
@@ -134,8 +136,8 @@ def foreign_listener(url):
     if not loopback(url):
         return ''
     try:
-        parsed = urlparse(url.strip())
-        require_own_listener(parsed.port or (443 if parsed.scheme == 'https' else 80))
+        parsed = urlparse(str(url or '').strip())
+        require_own_listener(parsed.port if parsed.port is not None else (443 if parsed.scheme == 'https' else 80))
     except PermissionError as exc:
         return str(exc)
     except (ConnectionError, ValueError):
@@ -154,7 +156,7 @@ def answers(url, path, timeout=0.5):
         return False
     try:
         parsed = urlparse(str(url or '').strip())
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == 'https' else 80)
     except ValueError:   # an invalid port never breaks the readiness check
         return False
     if parsed.scheme != 'http' or not parsed.hostname:
@@ -361,6 +363,102 @@ def report(phase, message, busy=True, echo=None):
         echo(message)
 
 
+PACKAGE_DEADLINE = 20 * 60  # seconds for the password prompt and the package transaction
+
+
+def install_packages(packages, deadline=PACKAGE_DEADLINE):
+    """pkexec pacman with a deadline. pkexec keeps this user's real UID, so a prompt left
+    open is ended (TERM, then KILL); a pacman transaction already running as root cannot
+    be signalled by this user and is never interrupted, so setup reports the failure and
+    pacman's own lock keeps the system consistent."""
+    proc = subprocess.Popen(['pkexec', 'pacman', '-S', '--needed', '--noconfirm', *packages],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return proc.wait(timeout=deadline)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return 1
+
+
+SETUP_DEADLINE = 45 * 60   # seconds for setup.sh (runtime packages) in total
+SETUP_TAIL = 4096
+
+
+def scope_stopped(scope, launcher=None):
+    """Stops a scope (TERM to every process in it, KILL after 10 s), kills and reaps its
+    launcher (systemd-run, then the helper itself; still our unreaped child) so a scope
+    registered late can no longer start anything, and returns True only once systemd
+    reports the scope inactive or failed."""
+    for _ in range(3):
+        try:
+            subprocess.run(['systemctl', '--user', 'stop', '--', scope], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if launcher is not None:
+            if launcher.poll() is None:
+                launcher.kill()
+            launcher.wait()
+        try:
+            subprocess.run(['systemctl', '--user', 'stop', '--', scope], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            state = subprocess.run(['systemctl', '--user', 'is-active', '--', scope], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            state = ''
+        if state in ('inactive', 'failed'):
+            return True
+        time.sleep(1)
+    return False
+
+
+def run_runtime_setup(deadline=SETUP_DEADLINE):
+    """Runs setup.sh in its own transient systemd scope with a hard total deadline.
+    Only the last 4 KiB of its output are kept, in memory. When it ends, or the deadline
+    passes, the scope is stopped, which ends and waits for every process it started
+    (whatever they did to their process group) before setup reports anything."""
+    scope = 'video-trans-setup-' + os.urandom(8).hex() + '.scope'
+    proc = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '--unit=' + scope,
+                             '-p', 'TimeoutStopSec=10s', '--', 'bash', str(ROOT / 'setup.sh')],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tail, timed_out = b'', False
+    end = time.monotonic() + deadline
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                left = end - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    break
+                ready = selector.select(min(left, 1.0))
+                if proc.poll() is not None:
+                    break  # setup.sh exited; whatever still holds or fills the pipe ends with the scope
+                if not ready:
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                tail = (tail + chunk)[-SETUP_TAIL:]
+    finally:
+        exited = proc.poll()  # its own exit code, before the cleanup below may kill it
+        # Ends everything still in the scope (TERM, KILL after 10 s), kills and reaps the
+        # launcher, and waits for systemd to confirm.
+        stopped = scope_stopped(scope, proc)
+        proc.stdout.close()
+        code = exited if exited is not None else 1
+    if not stopped:
+        return 1, f'Runtime setup could not be confirmed stopped; check systemctl --user status {scope}.'
+    if timed_out:
+        return 1, 'Runtime setup took longer than 45 minutes and was stopped.'
+    return code, tail.decode('utf-8', 'replace')
+
+
 def run_setup(echo=None):
     """Install missing system packages (pkexec), the runtime and the shortcut entries."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
@@ -381,21 +479,10 @@ def run_setup(echo=None):
                 commands = [command for command, package in PACKAGES.items() if package in packages]
                 raise RuntimeError('Install the programs ' + ', '.join(commands) + ' with your package manager, then set up again.')
             report('packages', 'Installing ' + ', '.join(packages) + ' · confirm the password prompt…', echo=echo)
-            if subprocess.run(['pkexec', 'pacman', '-S', '--needed', '--noconfirm', *packages],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            if install_packages(packages):
                 raise RuntimeError('Installing ' + ', '.join(packages) + ' was cancelled or failed.')
         report('runtime', 'Preparing the private Python runtime and Whisper (a few minutes the first time)…', echo=echo)
-        # Output goes to a private log; only its last 4 KiB is read back for the error.
-        DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
-        log_fd, log_name = tempfile.mkstemp(prefix='setup-', suffix='.log', dir=DATA)
-        try:
-            with os.fdopen(log_fd, 'w+b') as log:
-                code = subprocess.run(['bash', str(ROOT / 'setup.sh')], stdin=subprocess.DEVNULL,
-                                      stdout=log, stderr=log).returncode
-                log.seek(max(0, log.seek(0, os.SEEK_END) - 4096))
-                tail = log.read(4096).decode('utf-8', 'replace')
-        finally:
-            os.unlink(log_name)
+        code, tail = run_runtime_setup()
         if code:
             lines = [line for line in tail.splitlines() if line.strip()]
             raise RuntimeError('Runtime setup failed: ' + (lines[-1][:300] if lines else 'see setup.sh output'))

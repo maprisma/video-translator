@@ -10,17 +10,24 @@ apps_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 launcher="$bin_dir/video-trans"
 desktop="$apps_dir/video-trans.desktop"
 mkdir -p "$bin_dir" "$apps_dir"
+# Each file is written to a fresh exclusive temporary name next to it, then renamed into place.
+temporary=''
+trap 'if [[ -n "$temporary" ]]; then rm -f -- "$temporary"; fi' EXIT
 if [[ ! -e "$launcher" && ! -L "$launcher" ]] || { [[ -f "$launcher" && ! -L "$launcher" ]] && grep -qxF "$marker" "$launcher"; }; then
-  printf '#!/usr/bin/env bash\n%s\nexec bash %q "$@"\n' "$marker" "$source_dir/bridge.sh" > "$launcher.tmp"
-  chmod 755 "$launcher.tmp"
-  mv -f "$launcher.tmp" "$launcher"
+  temporary="$(mktemp "$bin_dir/.video-trans.XXXXXX")"
+  printf '#!/usr/bin/env bash\n%s\nexec bash %q "$@"\n' "$marker" "$source_dir/bridge.sh" > "$temporary"
+  chmod 755 "$temporary"
+  mv -f -- "$temporary" "$launcher"
+  temporary=''
 else
   echo "Kept existing $launcher (not managed by Maprisma Video Translator); desktop actions need the video-trans command."
 fi
 if [[ ! -e "$desktop" && ! -L "$desktop" ]] || { [[ -f "$desktop" && ! -L "$desktop" ]] && grep -qxF 'X-Video-Trans-Managed=true' "$desktop"; }; then
-  python3 "$source_dir/desktop-exec.py" "$source_dir/video-trans.desktop" "$launcher" > "$desktop.tmp"
-  chmod 644 "$desktop.tmp"
-  mv -f "$desktop.tmp" "$desktop"
+  temporary="$(mktemp "$apps_dir/.video-trans.desktop.XXXXXX")"
+  python3 "$source_dir/desktop-exec.py" "$source_dir/video-trans.desktop" "$launcher" > "$temporary"
+  chmod 644 "$temporary"
+  mv -f -- "$temporary" "$desktop"
+  temporary=''
 else
   echo "Kept existing $desktop (not managed by Maprisma Video Translator)."
 fi

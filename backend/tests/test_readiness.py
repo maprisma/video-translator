@@ -17,11 +17,8 @@ class StepTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         cache = Path(self.directory.name)
-        for model in ('small',):
-            snapshot = cache / ('models--' + readiness.WHISPER[model][0].replace('/', '--')) / 'snapshots/abc'
-            snapshot.mkdir(parents=True)
-            (snapshot / 'model.bin').write_bytes(b'')
         self.patches = [patch.dict(os.environ, HF_HUB_CACHE=str(cache)),
+                        patch.object(readiness.whisper_store, 'verified', side_effect=lambda model: model == 'small'),
                         patch.object(readiness, 'runtime_ready', return_value=True),
                         patch.object(readiness, 'missing_packages', return_value=[]),
                         patch.object(readiness, 'default_device', return_value='usb.monitor'),
@@ -313,3 +310,177 @@ class DesktopPackageTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WhisperPinTests(unittest.TestCase):
+    def store(self, folder):
+        import whisper_store
+        return patch.object(whisper_store, 'STORE', Path(folder) / 'whisper')
+
+    def write_model(self, target, files):
+        target.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (target / name).write_bytes(content)
+
+    def test_only_a_fully_matching_download_enters_the_store(self):
+        import hashlib, whisper_store
+        files = {'model.bin': b'weights', 'config.json': b'{}'}
+        pinned = {'model.bin': 'sha256:' + hashlib.sha256(b'weights').hexdigest(),
+                  'config.json': 'gitsha1:' + hashlib.sha1(b'blob 2\0{}').hexdigest()}
+        with tempfile.TemporaryDirectory() as folder, self.store(folder), \
+             patch.dict(whisper_store.MODELS, {'tiny': ('repo/tiny', '1 MB', 'a' * 40, pinned)}):
+            store = whisper_store.private_store()
+            self.assertEqual(oct(store.stat().st_mode & 0o777), '0o700')
+            bad = store / '.download-bad'; self.write_model(bad, files | {'model.bin': b'tampered'})
+            self.assertFalse(whisper_store.adopt('tiny', bad))
+            self.assertFalse(bad.exists()); self.assertFalse(whisper_store.verified('tiny'))
+            good = store / '.download-good'; self.write_model(good, files)
+            self.assertTrue(whisper_store.adopt('tiny', good))
+            self.assertTrue(whisper_store.verified('tiny'))
+            self.assertEqual(whisper_store.folder('tiny').name, 'tiny-' + 'a' * 40)
+            # A symlink swapped in later is not accepted.
+            target = whisper_store.folder('tiny') / 'model.bin'
+            target.unlink(); target.symlink_to('/etc/hostname')
+            self.assertFalse(whisper_store.verified('tiny'))
+
+    def test_symlinked_download_files_are_rejected(self):
+        import hashlib, whisper_store
+        with tempfile.TemporaryDirectory() as folder, self.store(folder):
+            outside = Path(folder) / 'outside.bin'; outside.write_bytes(b'weights')
+            pinned = {'model.bin': 'sha256:' + hashlib.sha256(b'weights').hexdigest()}
+            with patch.dict(whisper_store.MODELS, {'tiny': ('repo/tiny', '1 MB', 'b' * 40, pinned)}):
+                download = whisper_store.private_store() / '.download-x'; download.mkdir()
+                (download / 'model.bin').symlink_to(outside)
+                self.assertFalse(whisper_store.adopt('tiny', download))
+
+    def test_every_offered_model_pins_a_commit_and_every_file(self):
+        for model, (repo, size, revision, files) in readiness.WHISPER.items():
+            self.assertRegex(revision, r'^[0-9a-f]{40}$', model)
+            self.assertIn('model.bin', files)
+            self.assertRegex(files['model.bin'], r'^sha256:[0-9a-f]{64}$')
+            for name, expected in files.items():
+                self.assertRegex(expected, r'^(sha256:[0-9a-f]{64}|gitsha1:[0-9a-f]{40})$', (model, name))
+
+    def test_runtime_needs_the_current_lock_record(self):
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder); (data / 'runtime/bin').mkdir(parents=True)
+            python = data / 'runtime/bin/python'; python.write_text(''); python.chmod(0o755)
+            with patch.object(readiness, 'DATA', data), patch.object(readiness, 'RUNTIME_PYTHON', python):
+                self.assertFalse(readiness.runtime_ready())
+                import hashlib
+                (data / 'runtime/.verified-lock').write_text(hashlib.sha256((readiness.ROOT / 'requirements.lock').read_bytes()).hexdigest() + '\n')
+                self.assertTrue(readiness.runtime_ready())
+
+    def test_requirements_lock_pins_every_package_with_hashes(self):
+        import re
+        entries = re.split(r'\n(?=\S)', '\n'.join(l for l in (readiness.ROOT / 'requirements.lock').read_text().splitlines()
+                                                 if l.strip() and not l.startswith('#')))
+        self.assertGreater(len(entries), 20)
+        for entry in entries:
+            self.assertRegex(entry, r'^[a-z0-9][a-z0-9._-]*==\S+ ')
+            self.assertRegex(entry, r'--hash=sha256:[0-9a-f]{64}')
+
+    def test_setup_script_rebuilds_from_the_hashed_lock(self):
+        script = (readiness.ROOT / 'setup.sh').read_text()
+        self.assertIn('--require-hashes', script)
+        self.assertIn('--only-binary :all:', script)
+        self.assertIn('--reinstall', script)
+        self.assertIn('uv pip sync', script)
+        self.assertIn('python_version=3.12.14', script)
+        self.assertIn('--managed-python', script)
+
+    def test_package_install_has_a_deadline(self):
+        import subprocess
+        real_popen = subprocess.Popen
+        with patch('readiness.subprocess.Popen', side_effect=lambda argv, **kw: real_popen(['sleep', '30'])) as popen:
+            import time
+            start = time.monotonic()
+            self.assertEqual(readiness.install_packages(['ffmpeg'], deadline=1), 1)
+            self.assertLess(time.monotonic() - start, 4)
+        self.assertEqual(popen.call_args.args[0][:4], ['pkexec', 'pacman', '-S', '--needed'])
+
+    def test_runtime_setup_has_a_deadline_and_ends_its_scope(self):
+        calls = []
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+        import subprocess
+        real_popen = subprocess.Popen
+        started = []
+        def fake_popen(argv, **kwargs):
+            started.append(real_popen(['sleep', '30'], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL))
+            return started[-1]
+        def stop_scope(scope, launcher=None):
+            fake_run(['systemctl', '--user', 'stop', scope])
+            self.assertIs(launcher, started[-1])   # the launcher is handed over to be killed and reaped
+            launcher.kill(); launcher.wait()
+            return True
+        with patch.object(readiness, 'ROOT', Path(tempfile.gettempdir())), \
+             patch('readiness.subprocess.Popen', side_effect=fake_popen) as popen, \
+             patch.object(readiness, 'scope_stopped', side_effect=stop_scope):
+            import time
+            start = time.monotonic()
+            code, message = readiness.run_runtime_setup(deadline=1)
+            self.assertLess(time.monotonic() - start, 4)
+        self.assertEqual(code, 1)
+        self.assertIn('45 minutes', message)
+        self.assertEqual(calls[0][:3], ['systemctl', '--user', 'stop'])
+        self.assertTrue(calls[0][3].startswith('video-trans-setup-') and calls[0][3].endswith('.scope'))
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[:4], ['systemd-run', '--user', '--scope', '--quiet'])
+
+
+class ScopeStopTests(unittest.TestCase):
+    def test_scope_counts_as_stopped_only_when_systemd_says_so(self):
+        replies = iter(['active', 'activating', 'inactive'])
+        def run(argv, **kwargs):
+            return type('R', (), {'stdout': next(replies) if 'is-active' in argv else ''})()
+        with patch('readiness.subprocess.run', side_effect=run), patch('readiness.time.sleep'):
+            self.assertTrue(readiness.scope_stopped('video-trans-setup-x.scope'))
+        with patch('readiness.subprocess.run', side_effect=OSError('no bus')), patch('readiness.time.sleep'):
+            self.assertFalse(readiness.scope_stopped('video-trans-setup-x.scope'))
+
+
+class SetupScopeTests(unittest.TestCase):
+    def test_scope_stop_kills_and_reaps_the_launcher_before_asking_systemd(self):
+        from unittest.mock import Mock
+        launcher = Mock(); launcher.poll.return_value = None
+        order = []
+        launcher.kill.side_effect = lambda: order.append('kill')
+        def run(argv, **kwargs):
+            if 'is-active' in argv:
+                order.append('is-active')
+                return type('R', (), {'stdout': 'inactive'})()
+            return type('R', (), {'stdout': ''})()
+        with patch('readiness.subprocess.run', side_effect=run):
+            self.assertTrue(readiness.scope_stopped('video-trans-setup-x.scope', launcher))
+        self.assertEqual(order, ['kill', 'is-active'])
+        launcher.wait.assert_called()
+
+    def test_real_setup_scope_ends_a_pipe_holding_leftover(self):
+        # setup.sh exits at once; its setsid grandchild ignores TERM and floods the pipe.
+        import shutil, subprocess, time
+        if not shutil.which('systemd-run'):
+            self.skipTest('no systemd-run')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder); pid_file = root / 'pid'
+            (root / 'setup.sh').write_text(
+                'setsid sh -c \'trap "" TERM; while :; do echo xxxxxxxxxxxxxxxx; done\' &\n'
+                f'echo $! > {pid_file}\nexit 0\n')
+            with patch.object(readiness, 'ROOT', root):
+                start = time.monotonic()
+                code, tail = readiness.run_runtime_setup(deadline=120)
+                self.assertLess(time.monotonic() - start, 40)
+            self.assertEqual(code, 0)
+            self.assertFalse(Path('/proc/' + pid_file.read_text().strip()).exists())
+
+
+class RefusedLoopbackTests(unittest.TestCase):
+    def test_refused_loopback_address_is_never_probed(self):
+        with patch.object(readiness, 'require_own_listener') as owner, patch.object(readiness.socket, 'create_connection') as connect:
+            for url in ('http://user@127.0.0.1:8080', 'http://127.0.0.1:0', None, 42):
+                self.assertFalse(readiness.loopback(url))
+                self.assertEqual(readiness.foreign_listener(url), '')
+                self.assertFalse(readiness.answers(url, '/health'))
+        owner.assert_not_called()
+        connect.assert_not_called()
+

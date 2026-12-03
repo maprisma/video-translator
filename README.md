@@ -25,9 +25,9 @@ This installs for the current user and needs no root:
 
 Add **Maprisma Video Translator** in **COSMIC Settings → Desktop → Panel → Applets**. While something is missing, the menu says what, with a button that does it:
 
-1. **Set up now** creates a private Python 3.12 runtime under `~/.local/share/video-trans/runtime`, with pinned PySide6, faster-whisper and httpx, plus the `video-trans` command. It needs `ffmpeg`, `pactl`, `uv` and (outside KDE) `grim`. Any that are missing are installed with `pacman`, after a password prompt.
+1. **Set up now** creates a private Python runtime under `~/.local/share/video-trans/runtime`, with pinned PySide6, faster-whisper and httpx, plus the `video-trans` command. It needs `ffmpeg`, `pactl`, `uv` and (outside KDE) `grim`. Any that are missing are installed with `pacman`, after a password prompt (20-minute limit). The runtime uses CPython 3.12.14 (uv checks the interpreter download against the SHA256 it ships for it) and `backend/requirements.lock`, which lists every package at an exact version with the SHA256 of each allowed file; `uv pip sync --require-hashes --only-binary :all: --reinstall` installs exactly those files. A runtime not built from the current lock (`runtime/.verified-lock`) is deleted and made again. Setup runs in its own transient systemd scope with a 45-minute limit; only the last 4 KiB of its output are kept, in memory, and the scope is stopped when it ends, which ends every process it started.
 2. **Use <device>** chooses the playback device to caption.
-3. **Download Whisper …** fetches the speech model once (small: 480 MB).
+3. **Download Whisper …** fetches the speech model once (small: 480 MB). Each offered model is pinned to one Hugging Face commit; the download goes into a private folder (`~/.local/share/video-trans/whisper/`, `0700`), every file is checked there (`model.bin` by SHA256, the small files by their Git blob hash) and only then moved into place. Models load only from there, offline. A download that has not finished after one hour is stopped. The full path of a local faster-whisper model folder also works; other Hugging Face names are not downloaded.
 4. If llama.cpp is not running and has no user service, the menu offers Ollama or an online provider.
 5. **Choose a model automatically** picks an installed text model for the target language.
 
@@ -55,8 +55,9 @@ For live verification: check login autostart, all three mouse buttons, menu sett
 
 - Audio stays on your computer. Only recognised text goes to the translation server. The **Translation server** section says where: *Recognised text stays on this computer* only for a loopback address (`127.0.0.0/8`, `::1`, or `localhost` when it resolves only to those), otherwise *Recognised text is sent to <host> (encrypted, HTTPS)*. Any other address, also a llama.cpp or Ollama server on your network, must use `https://`: a remote `http://` address, a URL with credentials or an invalid port is refused before anything is sent, and redirects are never followed.
 - Before any request to a loopback address (also the setup check), the backend checks in `/proc/net/tcp{,6}` that the port's listener runs as your account; a port held by another account is a failed setup step and gets nothing.
-- The controller socket and the locks live in `$XDG_RUNTIME_DIR` only when it is a real folder of yours that no one else can write to (and every folder above it is closed to other accounts); otherwise in `/tmp/video-trans-<uid>/` (`0700`, checked to be yours), never directly in shared `/tmp`. The applet, tray, caption window and backend clients check that the socket's other end runs as your account (`SO_PEERCRED`) before sending anything.
+- The controller socket and the locks live in `$XDG_RUNTIME_DIR` only when it is a real folder of yours that no one else can write to (and every folder above it is closed to other accounts); otherwise in `/tmp/video-trans-<uid>/` (`0700`, checked to be yours), never directly in shared `/tmp`. The applet, tray, caption window and backend clients check that the socket's other end runs as your account (`SO_PEERCRED`) before sending anything; the controller checks every incoming connection the same way, reads at most 64 KiB per request line, and starts under a lock, so two starts at once never replace each other's socket.
 - **Automatic caption colour** samples the screen. Every 2 seconds, while the captions are open and Automatic is selected, the caption helper runs `grim` on the 60-pixel strip just above the captions, scaled to 5 % and held in memory. It sends only the mean brightness to the controller. Choose any other caption colour to stop this. KDE uses the fallback described above and does not sample the screen.
+- The speech worker runs in its own transient systemd scope (`video-trans-worker-….scope`). If it has not exited 20 seconds after Stop, the scope is stopped (TERM, then KILL after 5 seconds) together with a provider user service the worker had started; a new worker starts only once systemd reports all of them inactive. Startup (download, model load, provider) is stopped after 70 minutes, Refresh models and Auto-select after 3 minutes.
 - The controller runs only while it is needed. If the caption helper stops polling (applet removed), the controller stops capturing within 10 seconds.
 
 | Data | Location |
@@ -66,7 +67,7 @@ For live verification: check login autostart, all three mouse buttons, menu sett
 | Settings | `~/.config/video-trans/settings.json` |
 | Saved API keys (optional, owner-only) | `~/.config/video-trans/credentials.json` |
 | Python runtime | `~/.local/share/video-trans/runtime/` |
-| Whisper models | `~/.cache/huggingface/hub/` |
+| Whisper models | `~/.local/share/video-trans/whisper/` (private, verified; earlier versions used `~/.cache/huggingface/hub/`, which can be deleted) |
 
 ## F12: a screenshot with a note
 

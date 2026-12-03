@@ -105,3 +105,109 @@ class LifecycleTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PinnedDownloadTests(unittest.TestCase):
+    def backend(self):
+        import backend
+        subject = backend.Backend()
+        subject.check = Mock()
+        return backend, subject
+
+    def test_download_fetches_the_pinned_revision_into_the_private_store_and_checks_it(self):
+        import tempfile
+        backend, subject = self.backend()
+        child = Mock(); child.poll.return_value = 0; child.returncode = 0
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(backend.whisper_store, 'STORE', Path(folder) / 'whisper'), \
+             patch.object(backend.whisper_store, 'verified', return_value=False), \
+             patch.object(backend.whisper_store, 'adopt', return_value=True) as adopt, \
+             patch.object(backend.subprocess, 'Popen', return_value=child) as popen, patch.object(backend, 'emit'):
+            subject.download_speech({'speech_model': 'small'})
+            argv = popen.call_args.args[0]
+            repo, _, revision, _ = backend.WHISPER['small']
+            self.assertEqual(argv[-3:-1], [repo, revision])
+            self.assertTrue(argv[-1].startswith(str(Path(folder) / 'whisper' / '.download-')))
+            self.assertIn('output_dir=sys.argv[3], revision=sys.argv[2]', argv[2])
+            adopt.assert_called_once()
+            self.assertFalse(Path(argv[-1]).exists())                 # temporary folder removed
+
+    def test_mismatching_download_is_refused(self):
+        import tempfile
+        backend, subject = self.backend()
+        child = Mock(); child.poll.return_value = 0; child.returncode = 0
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(backend.whisper_store, 'STORE', Path(folder) / 'whisper'), \
+             patch.object(backend.whisper_store, 'verified', return_value=False), \
+             patch.object(backend.whisper_store, 'adopt', return_value=False), \
+             patch.object(backend.subprocess, 'Popen', return_value=child), patch.object(backend, 'emit'):
+            with self.assertRaises(RuntimeError) as raised:
+                subject.download_speech({'speech_model': 'small'})
+        self.assertIn('checksums', str(raised.exception))
+
+    def test_download_has_a_hard_deadline(self):
+        import tempfile
+        backend, subject = self.backend()
+        child = Mock(); child.poll.return_value = None
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(backend.whisper_store, 'STORE', Path(folder) / 'whisper'), \
+             patch.object(backend.whisper_store, 'verified', return_value=False), patch.object(backend, 'DOWNLOAD_DEADLINE', 0), \
+             patch.object(backend.subprocess, 'Popen', return_value=child), patch.object(backend, 'emit'):
+            with self.assertRaises(RuntimeError):
+                subject.download_speech({'speech_model': 'small'})
+        child.terminate.assert_called_once()
+        self.assertIsNone(subject.download)
+
+    def test_verified_model_needs_no_download(self):
+        backend, subject = self.backend()
+        with patch.object(backend.whisper_store, 'verified', return_value=True), \
+             patch.object(backend.subprocess, 'Popen') as popen, patch.object(backend, 'emit'):
+            subject.download_speech({'speech_model': 'small'})
+        popen.assert_not_called()
+
+    def test_only_verified_pinned_models_or_local_folders_are_loaded(self):
+        import backend, tempfile
+        with patch.object(backend.whisper_store, 'verified', return_value=True):
+            self.assertTrue(backend.speech_model_path('small').endswith('small-' + backend.WHISPER['small'][2]))
+        with patch.object(backend.whisper_store, 'verified', return_value=False):
+            with self.assertRaises(ValueError):
+                backend.speech_model_path('small')
+        for name in ('tiny.en', 'Systran/faster-whisper-small', '../models', 'relative/folder', ''):
+            with self.assertRaises(ValueError):
+                backend.speech_model_path(name)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError):
+                backend.speech_model_path(folder)
+            (Path(folder) / 'model.bin').write_bytes(b'')
+            self.assertEqual(backend.speech_model_path(folder), folder)
+
+    def test_provider_reports_a_service_before_starting_it(self):
+        import backend
+        subject = backend.Backend()
+        with patch.object(backend, 'emit') as emit:
+            subject.configure({'settings': dict(DEFAULTS), 'token': ''})
+            subject.provider.on_owned('llama-server.service')
+        emit.assert_called_with('owned_service', unit='llama-server.service')
+
+
+class ForeignPortMessageTests(unittest.TestCase):
+    def test_foreign_listener_message_reaches_the_startup_check(self):
+        backend = Backend()
+        backend.provider = Mock()
+        backend.provider.models.side_effect = PermissionError('Port 8080 belongs to another user account; refusing to send text to it.')
+        with patch.object(backend, 'configure'), patch('backend.capture_command'), patch('backend.shutil.which', return_value='/bin/tool'), \
+                patch('backend.importlib.util.find_spec', return_value=object()), patch('backend.emit') as emit:
+            with self.assertRaisesRegex(ValueError, 'belongs to another user account'):
+                backend.quick_check({'settings': DEFAULTS | {'model': 'translator'}})
+        checks = {c.kwargs['id']: c.kwargs for c in emit.call_args_list if c.args[0] == 'check'}
+        self.assertIn('another user account', checks['provider']['detail'])
+
+    def test_foreign_listener_message_reaches_the_status_line(self):
+        backend = Backend()
+        backend.jobs.put({'action': 'models', 'settings': dict(DEFAULTS)})
+        with patch.object(backend, 'configure', side_effect=PermissionError('Port 8080 belongs to another user account; refusing to send text to it.')), \
+                patch.object(backend, 'cleanup'), patch('backend.emit') as emit:
+            backend.work()
+        errors = [c.kwargs['message'] for c in emit.call_args_list if c.args[0] == 'error']
+        self.assertEqual(errors, ['Port 8080 belongs to another user account; refusing to send text to it.'])
+

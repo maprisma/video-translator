@@ -73,9 +73,7 @@ void saveLook({bool? screenshotKey, String? corners, String? skin, File? file}) 
     if (normalizeSkin(skin) == 'native') { settings.remove(skinKey); } else { settings[skinKey] = skin; }
   }
   target.parent.createSync(recursive: true);
-  final temporary = File('${target.path}.tmp');
-  temporary.writeAsStringSync(jsonEncode(settings));
-  temporary.renameSync(target.path);
+  writeFileAtomically(target, jsonEncode(settings));
   look.value = LookSettings.fromJson(settings);
 }
 

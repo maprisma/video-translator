@@ -1,15 +1,35 @@
 """Disposable worker process. Models never live in the caption controller or GNOME Shell."""
 import json
+from pathlib import Path
 import importlib.util
 import queue
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 from core import Provider, LANGUAGES, capture_command, audio_devices, local_provider_choice, suggest_model
+import whisper_store
+from whisper_store import MODELS as WHISPER
+
+DOWNLOAD_DEADLINE = 3600  # seconds for one Whisper model download and check
+
+
+def speech_model_path(model):
+    """The folder Whisper loads: the verified snapshot of a pinned model, or a local model
+    folder given as an absolute path. Other Hugging Face names have no pinned revision and
+    are not downloaded."""
+    if model in WHISPER:
+        if not whisper_store.verified(model):
+            raise ValueError('Download Whisper ' + model + ' first.')
+        return str(whisper_store.folder(model))
+    path = Path(model)
+    if path.is_absolute() and (path / 'model.bin').is_file():
+        return str(path)
+    raise ValueError('Choose one of the offered Whisper models, or enter the full path of a local faster-whisper model folder.')
 
 
 def emit(kind, **values):
@@ -70,6 +90,8 @@ class Backend:
         if not self.provider:
             self.signature = signature
             self.provider = Provider(settings, command.get('token', ''), self.stop)
+            # The GUI stops it should this worker have to be ended from outside.
+            self.provider.on_owned = lambda unit: emit('owned_service', unit=unit)
         else:
             self.provider.settings = settings
         return settings
@@ -120,7 +142,7 @@ class Backend:
                 if not settings['model']:
                     raise ValueError('Select an online translation model.')
                 return
-            detail = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else ('Authentication failed; check your API key or bearer token.' if status_code in (401, 403) else 'Provider is unavailable; check its endpoint and service.')
+            detail = str(exc) if isinstance(exc, (ValueError, RuntimeError, PermissionError)) else ('Authentication failed; check your API key or bearer token.' if status_code in (401, 403) else 'Provider is unavailable; check its endpoint and service.')
             self.check('provider', 'Translation provider', 'error', detail)
             self.check('model', 'Translation model', 'error', 'Could not verify the configured model')
             raise ValueError(detail) from None
@@ -130,23 +152,51 @@ class Backend:
         self.check('model', 'Translation model', 'ok', settings['model'])
 
     def download_speech(self, settings):
-        emit('status', message='Downloading/checking Whisper ' + settings['speech_model'] + '…')
-        # Downloads are cancellable children; closing during first-run setup must
-        # not leave a network download or a provider service alive.
+        model = settings['speech_model']
+        if model not in WHISPER:
+            speech_model_path(model)  # a local model folder: nothing to download
+            self.check('whisper', 'Whisper', 'ok', 'local model folder')
+            return
+        if whisper_store.verified(model):
+            self.check('whisper', 'Whisper', 'ok', model + ' · downloaded and verified')
+            return
+        emit('status', message='Downloading/checking Whisper ' + model + '…')
+        repo, _, revision, _ = WHISPER[model]
+        store = whisper_store.private_store()
+        download = Path(tempfile.mkdtemp(prefix='.download-', dir=store))
+        # Exactly the pinned commit, into a private folder (not the shared Hugging Face
+        # cache); every file is checked against its pinned hash before the model is used.
+        # Downloads are cancellable children with a hard deadline.
         self.download = subprocess.Popen([
             sys.executable, '-c',
-            'from faster_whisper import WhisperModel\nimport sys\n'
-            'try:\n WhisperModel(sys.argv[1], device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True)\n'
-            'except Exception:\n WhisperModel(sys.argv[1], device="cpu", compute_type="int8", cpu_threads=4)\n',
-            settings['speech_model']], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        while self.download.poll() is None:
-            if self.stop.wait(0.2):
-                return
-        if self.download.returncode:
-            self.check('whisper', 'Whisper', 'error', 'Speech model download/load failed')
-            raise RuntimeError('Speech model download/load failed. Check internet access, disk space or the model name.')
-        self.download = None
-        self.check('whisper', 'Whisper', 'ok', settings['speech_model'] + ' · downloaded and ready')
+            'import sys\n'
+            'from faster_whisper.utils import download_model\n'
+            'download_model(sys.argv[1], output_dir=sys.argv[3], revision=sys.argv[2])\n',
+            repo, revision, str(download)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + DOWNLOAD_DEADLINE
+            while self.download.poll() is None:
+                if self.stop.wait(0.2):
+                    return
+                if time.monotonic() > deadline:
+                    self.download.terminate()
+                    try:
+                        self.download.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.download.kill()
+                        self.download.wait()
+                    self.check('whisper', 'Whisper', 'error', 'Speech model download took too long')
+                    raise RuntimeError('Speech model download did not finish within an hour. Check your connection and retry.')
+            if self.download.returncode:
+                self.check('whisper', 'Whisper', 'error', 'Speech model download/load failed')
+                raise RuntimeError('Speech model download/load failed. Check internet access, disk space or the model name.')
+            if not whisper_store.adopt(model, download):
+                self.check('whisper', 'Whisper', 'error', 'Downloaded model does not match its checksums')
+                raise RuntimeError('The downloaded speech model did not match its published checksums and was not used.')
+        finally:
+            self.download = None
+            shutil.rmtree(download, ignore_errors=True)  # a partial or rejected download
+        self.check('whisper', 'Whisper', 'ok', model + ' · downloaded and verified')
 
     def run_capture(self, settings):
         import numpy as np
@@ -158,7 +208,9 @@ class Backend:
         if self.stop.is_set():
             return
         # CPU int8 leaves the local GPU available to llama.cpp / Ollama.
-        self.speech = WhisperModel(settings['speech_model'], device='cpu', compute_type='int8', cpu_threads=4, local_files_only=True)
+        # The verified snapshot of the pinned revision, offline.
+        self.speech = WhisperModel(speech_model_path(settings['speech_model']), device='cpu', compute_type='int8',
+                                   cpu_threads=4, local_files_only=True)
         self.check('whisper', 'Whisper', 'ok', settings['speech_model'] + ' · ready')
         if self.stop.is_set():
             return
@@ -294,7 +346,7 @@ class Backend:
                 return
             except Exception as exc:
                 # Never expose provider response bodies or Authorization headers.
-                message = str(exc) if isinstance(exc, (ValueError, RuntimeError, FileNotFoundError)) else type(exc).__name__
+                message = str(exc) if isinstance(exc, (ValueError, RuntimeError, FileNotFoundError, PermissionError)) else type(exc).__name__
                 emit('error', message=message)
                 if action in ('start', 'models', 'suggest', 'download'):
                     self.cleanup()

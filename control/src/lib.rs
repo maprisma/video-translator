@@ -1,7 +1,7 @@
 pub mod i18n;
 pub use i18n::{tr, trf};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 pub const LANGUAGES: [&str; 18] = [
@@ -156,6 +156,47 @@ pub fn sibling(name: &str) -> PathBuf {
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| name.into())
+}
+
+/// Text for a desktop notification body: no markup characters (`<`, `>`, `&` are dropped, since
+/// notification servers may read the body as markup), no control characters, at most 300 characters.
+pub fn plain_notice(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '<' | '>' | '&') && !c.is_control())
+        .take(300)
+        .collect()
+}
+
+/// Writes `bytes` to `path` through a fresh temporary file next to it, created exclusively
+/// (`create_new`: never an existing file or link, never a name the window uses at the same
+/// moment), then renamed into place.
+pub fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mut attempt = 0;
+    loop {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = folder.join(format!(".{name}.{}-{unique}-{count}.tmp", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 => {
+                attempt += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(bytes).and_then(|_| file.sync_all()).and_then(|_| std::fs::rename(&temporary, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        return written;
+    }
 }
 
 pub fn spawn(program: PathBuf) {
@@ -348,6 +389,28 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    #[test]
+    fn atomic_writes_use_fresh_names_and_replace_the_file() {
+        let folder = std::env::temp_dir().join(format!("vt-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("interface.json");
+        // A fixed name someone else left (or links) is neither used nor followed.
+        std::fs::write(folder.join("interface.json.tmp"), "other").unwrap();
+        write_atomically(&path, b"{\"a\":1}").unwrap();
+        write_atomically(&path, b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        assert_eq!(std::fs::read_to_string(folder.join("interface.json.tmp")).unwrap(), "other");
+        let names: Vec<_> = std::fs::read_dir(&folder).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        assert_eq!(names.len(), 2, "no temporary file left: {names:?}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn notices_are_plain_and_bounded() {
+        assert_eq!(plain_notice("<b>Port</b> 8080 & co\n-x"), "bPort/b 8080  co-x");
+        assert_eq!(plain_notice(&"a".repeat(1000)).chars().count(), 300);
     }
 
     #[test]

@@ -9,7 +9,6 @@
 // GNOME extension did; the applet also keeps the caption window helper
 // (maprisma-video-translator-captions) running, which draws the captions while the controller shows them.
 
-use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -51,12 +50,13 @@ fn main() -> cosmic::iced::Result {
 // ------------------------------------------------------------------------- paths
 
 fn notify(text: &str) {
-    let _ = std::process::Command::new("notify-send")
-        .args(["--app-name=Maprisma Video Translator", "-i", ICON, &tr("Maprisma Video Translator"), &tr(text)])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    // "--" before the texts, which are plain (no markup, no control characters, bounded); the
+    // child is reaped (spawn_args), so the long-running applet collects no zombies.
+    let (title, body) = (tr("Maprisma Video Translator"), plain_notice(&tr(text)));
+    spawn_args(
+        "notify-send".into(),
+        &["--app-name=Maprisma Video Translator", "-i", ICON, "--", &title, &body],
+    );
 }
 
 // ------------------------------------------------------------------------- widgets

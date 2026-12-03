@@ -66,13 +66,22 @@ fn main() -> cosmic::iced::Result {
 }
 
 fn single_instance() -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         // In the private runtime folder (the control crate's runtime_dir), never shared /tmp.
         .open(maprisma_video_translator_control::runtime_dir().ok()?.join("maprisma-video-translator-captions.lock"))
         .ok()?;
+    // Only our own regular file: a lock another account made could be held to block us.
+    let meta = file.metadata().ok()?;
+    // SAFETY: getuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+        return None;
+    }
     // SAFETY: flock on a file descriptor we own; the lock lives as long as the file.
     let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     locked.then_some(file)
@@ -121,7 +130,9 @@ fn ppm_luminance(data: &[u8]) -> Option<f64> {
         return None;
     }
     let (width, height): (usize, usize) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
-    let pixels = data.get(i + 1..i + 1 + width * height * 3)?;
+    let start = i.checked_add(1)?;
+    let end = width.checked_mul(height)?.checked_mul(3)?.checked_add(start)?;
+    let pixels = data.get(start..end)?;
     if pixels.is_empty() {
         return None;
     }
@@ -688,6 +699,14 @@ impl cosmic::Application for Captions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_ppm_sizes_do_not_overflow() {
+        let data = format!("P6\n{} {}\n255\n", usize::MAX, usize::MAX).into_bytes();
+        assert_eq!(ppm_luminance(&data), None);
+        let data = format!("P6\n{} 3\n255\n", usize::MAX / 4).into_bytes();
+        assert_eq!(ppm_luminance(&data), None);
+    }
 
     #[test]
     fn luminance_of_a_ppm() {
