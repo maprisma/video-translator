@@ -132,7 +132,7 @@ fn ppm_luminance(data: &[u8]) -> Option<f64> {
     Some(sum / (255.0 * (width * height) as f64))
 }
 
-// A failed capture disables sampling for this helper's lifetime. KWin has layer-shell
+// A failed capture is retried every 2 seconds (see below). KWin has layer-shell
 // but no wlr-screencopy; avoid even the first grim process there.
 // (look::desktop: also without XDG_CURRENT_DESKTOP, from the session's other marks.)
 fn sampling_available() -> bool {
