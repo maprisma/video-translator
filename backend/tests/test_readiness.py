@@ -361,15 +361,22 @@ class WhisperPinTests(unittest.TestCase):
             for name, expected in files.items():
                 self.assertRegex(expected, r'^(sha256:[0-9a-f]{64}|gitsha1:[0-9a-f]{40})$', (model, name))
 
-    def test_runtime_needs_the_current_lock_record(self):
-        with tempfile.TemporaryDirectory() as folder:
-            data = Path(folder); (data / 'runtime/bin').mkdir(parents=True)
-            python = data / 'runtime/bin/python'; python.write_text(''); python.chmod(0o755)
-            with patch.object(readiness, 'DATA', data), patch.object(readiness, 'RUNTIME_PYTHON', python):
-                self.assertFalse(readiness.runtime_ready())
-                import hashlib
-                (data / 'runtime/.verified-lock').write_text(hashlib.sha256((readiness.ROOT / 'requirements.lock').read_bytes()).hexdigest() + '\n')
-                self.assertTrue(readiness.runtime_ready())
+    def test_runtime_needs_the_current_receipt(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, XDG_DATA_HOME=folder):
+            runtime = Path(folder) / 'video-trans/runtime'; (runtime / 'bin').mkdir(parents=True)
+            python = runtime / 'bin/python'; python.write_text(''); python.chmod(0o755)
+            self.assertFalse(readiness.runtime_ready())
+            import hashlib   # the 0.7.5 receipt (lock hash only) no longer counts
+            (runtime / '.verified-lock').write_text(hashlib.sha256((readiness.ROOT / 'requirements.lock').read_bytes()).hexdigest() + '\n')
+            self.assertFalse(readiness.runtime_ready())
+            readiness.runtime_check.write_receipt()
+            self.assertTrue(readiness.runtime_ready())
+
+    def test_setup_starts_on_the_system_python(self):
+        with patch.object(readiness, 'setup_status', return_value=dict(busy=False)), \
+             patch.object(readiness, 'report'), patch.object(readiness.subprocess, 'Popen') as popen:
+            readiness.start_setup()
+        self.assertEqual(popen.call_args.args[0][:1], ['/usr/bin/python3'])
 
     def test_requirements_lock_pins_every_package_with_hashes(self):
         import re
@@ -386,7 +393,9 @@ class WhisperPinTests(unittest.TestCase):
         self.assertIn('--only-binary :all:', script)
         self.assertIn('--reinstall', script)
         self.assertIn('uv pip sync', script)
-        self.assertIn('python_version=3.12.14', script)
+        self.assertIn('python_version="$("${receipt[@]}" python-version)"', script)
+        self.assertEqual(readiness.runtime_check.PYTHON_VERSION, '3.12.14')
+        self.assertIn('"${receipt[@]}" write-receipt', script)
         self.assertIn('--managed-python', script)
 
     def test_package_install_has_a_deadline(self):

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
 
 from core import (CONFIG, LANGUAGES, endpoint_destination, load_tokens, peer_fd_is_me, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
                   save_json, text_color_options, valid_text_color)
+import runtime_check
 
 # The worker runs in its own transient systemd scope (cgroup): ffmpeg, a model download and
 # an owned `ollama serve` belong to it whatever they do to their process group, and
@@ -411,12 +412,17 @@ class Window(QMainWindow):
         if action in ('start', 'models', 'suggest'):
             self.last_error = ''
         if self.process.state() == QProcess.NotRunning:
+            # Each worker start checks the runtime's receipt again: setup may have removed or
+            # be rebuilding the runtime since the controller started.
+            if not runtime_check.verified():
+                self.set_status(runtime_check.NEEDS_SETUP)
+                return False
             self.buffer.clear()
             self.forced_stop = False
             self.worker_scope = 'video-trans-worker-' + os.urandom(8).hex() + '.scope'
             self.process.start('systemd-run', ['--user', '--scope', '--quiet', '--collect',
                                                '--unit=' + self.worker_scope, '-p', 'TimeoutStopSec=' + SCOPE_STOP_TIMEOUT,
-                                               '--', sys.executable, '-u', str(Path(__file__).with_name('backend.py'))])
+                                               '--', str(runtime_check.python()), '-u', str(Path(__file__).with_name('backend.py'))])
             if not self.process.waitForStarted(3000):
                 self.worker_scope = None
                 self.set_status('Worker failed to start. Press Set up now in the Maprisma Video Translator panel menu.')

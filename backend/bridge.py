@@ -84,9 +84,12 @@ def send(payload):
         if action == 'configure' and set(payload) <= {'action', 'settings'}:
             save_offline(payload.get('settings', {}))
             return offline_state()
-        if not readiness.runtime_ready():
-            raise RuntimeError('Maprisma Video Translator needs its one-time setup first. Press Set up now, or run video-trans setup.')
-        subprocess.Popen([sys.executable, str(Path(__file__).with_name('gui.py')), '--controller'],
+        # The controller runs on the private runtime only when its receipt matches the current
+        # lock; the bridge itself runs on the system Python (bridge.sh).
+        import runtime_check
+        if not runtime_check.verified():
+            raise RuntimeError(runtime_check.NEEDS_SETUP)
+        subprocess.Popen([str(runtime_check.python()), str(Path(__file__).with_name('gui.py')), '--controller'],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
         deadline = time.monotonic() + 8

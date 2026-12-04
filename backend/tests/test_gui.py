@@ -379,7 +379,8 @@ class WorkerLifecycleTests(WindowFixture):
         self.window.process = process
         self.patches[2].stop()          # the real send()
         try:
-            self.assertTrue(self.window.send('models'))
+            with patch.object(gui.runtime_check, 'verified', return_value=True):
+                self.assertTrue(self.window.send('models'))
         finally:
             self.patches[2].start()
         program, args = process.start.call_args.args
@@ -387,7 +388,22 @@ class WorkerLifecycleTests(WindowFixture):
         self.assertEqual(args[:4], ['--user', '--scope', '--quiet', '--collect'])
         self.assertEqual(args[4], '--unit=' + self.window.worker_scope)
         self.assertRegex(self.window.worker_scope, r'^video-trans-worker-[0-9a-f]{16}\.scope$')
+        self.assertEqual(args[args.index('--') + 1], str(gui.runtime_check.python()))
         self.assertIn('backend.py', args[-1])
+
+    def test_worker_never_starts_without_a_verified_runtime(self):
+        process = Mock()
+        process.state.return_value = gui.QProcess.NotRunning
+        self.window.process = process
+        self.patches[2].stop()          # the real send()
+        try:
+            with patch.object(gui.runtime_check, 'verified', return_value=False):
+                self.assertFalse(self.window.send('start'))
+        finally:
+            self.patches[2].start()
+        process.start.assert_not_called()
+        self.assertIsNone(self.window.worker_scope)
+        self.assertIn('one-time setup', self.window.status.text())
 
     def test_stop_has_a_final_boundary_that_ends_the_scope(self):
         self.window.process = Mock()

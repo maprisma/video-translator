@@ -5,7 +5,6 @@ check is local and quick (files, pactl, systemctl, loopback HTTP); remote endpoi
 are never contacted here.
 """
 import fcntl
-import hashlib
 import json
 import os
 import re
@@ -15,18 +14,16 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 from urllib.parse import urlparse
 
 from core import endpoint_destination, require_own_listener, save_json
 import core
+import runtime_check
 import whisper_store
 
 ROOT = Path(__file__).resolve().parent
-DATA = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')) / 'video-trans'
-RUNTIME_PYTHON = DATA / 'runtime/bin/python'
 # Command → Arch package. Setup installs the missing ones through pkexec on Arch-based systems.
 # grim: the caption helper measures the video's brightness for the automatic caption colour.
 PACKAGES = {'ffmpeg': 'ffmpeg', 'pactl': 'libpulse', 'uv': 'uv', 'grim': 'grim'}
@@ -90,14 +87,9 @@ def missing_packages():
 
 
 def runtime_ready():
-    """The runtime exists and was built from the current requirements.lock (setup.sh)."""
-    if not (RUNTIME_PYTHON.is_file() and os.access(RUNTIME_PYTHON, os.X_OK)):
-        return False
-    try:
-        record = (DATA / 'runtime/.verified-lock').read_text().strip()
-        return record == hashlib.sha256((ROOT / 'requirements.lock').read_bytes()).hexdigest()
-    except OSError:
-        return False
+    """The runtime's receipt (setup.sh) matches the current requirements.lock, interpreter and
+    folder; see runtime_check.verified(). Nothing of the runtime is executed here."""
+    return runtime_check.verified()
 
 
 def shortcuts_installed():
@@ -499,7 +491,9 @@ def start_setup():
     if setup_status()['busy']:
         return
     report('starting', 'Starting setup…')
-    subprocess.Popen([sys.executable, str(ROOT / 'bridge.py'), 'setup'], stdin=subprocess.DEVNULL,
+    # Setup always runs on the system Python: the runtime it (re)builds may be missing, old
+    # or partly built.
+    subprocess.Popen([runtime_check.SYSTEM_PYTHON, str(ROOT / 'bridge.py'), 'setup'], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 

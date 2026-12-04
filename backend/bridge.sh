@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
+# The bridge (status, setup, settings, controller socket) is standard library only and always
+# runs on the system Python; it starts the controller on the private runtime only after
+# runtime_check.verified() accepted the runtime's receipt (bridge.py).
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-runtime_python="${XDG_DATA_HOME:-$HOME/.local/share}/video-trans/runtime/bin/python"
-if [[ ! -x "$runtime_python" ]]; then
-  # Before setup: the standard-library parts (status, setup, settings) run on the system Python.
-  runtime_python=python3
-fi
-exec "$runtime_python" "$source_dir/bridge.py" "$@"
+exec /usr/bin/python3 "$source_dir/bridge.py" "$@"
