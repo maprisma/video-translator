@@ -202,6 +202,89 @@ class InstallTests(Fixture):
         self.assertIn('already running', (self.home / 'second.out').read_text())
         self.assertTrue(runtime_check.verified())                   # the first setup finished normally
 
+    POISONED = {
+        'UV_PYTHON_DOWNLOADS_JSON_URL': 'https://evil.example/downloads.json',
+        'UV_PYTHON_INSTALL_MIRROR': 'https://evil.example/python',
+        'UV_PYPY_INSTALL_MIRROR': 'https://evil.example/pypy',
+        'UV_PYTHON_INSTALL_DIR': '/tmp/evil-pythons',
+        'UV_PYTHON_PREFERENCE': 'only-system',
+        'UV_PYTHON_DOWNLOADS': 'never',
+        'UV_INDEX_URL': 'https://evil.example/simple',
+        'UV_EXTRA_INDEX_URL': 'https://evil.example/extra',
+        'UV_DEFAULT_INDEX': 'https://evil.example/default',
+        'UV_CONFIG_FILE': '/tmp/evil-uv.toml',
+        'UV_NATIVE_TLS': '1',
+        'UV_INSECURE_HOST': 'evil.example',
+        'UV_NO_VERIFY_HASHES': '1',
+        'UV_OFFLINE': '1',
+        'UV_CACHE_DIR': '/tmp/evil-cache',
+        'UV_NO_CONFIG': '0',
+        'UV_NO_PROJECT': '0',
+        'UV_MANAGED_PYTHON': '0',
+        'PIP_INDEX_URL': 'https://evil.example/pip',
+        'PIP_EXTRA_INDEX_URL': 'https://evil.example/pip-extra',
+        'PYTHONPATH': '/tmp/evil-pythonpath',
+        'PYTHONSTARTUP': '/tmp/evil-startup.py',
+        'VIRTUAL_ENV': '/tmp/evil-venv',
+        'CONDA_PREFIX': '/tmp/evil-conda',
+        'LD_PRELOAD': '/tmp/evil.so',
+    }
+    FORCED = {'UV_NO_CONFIG': '1', 'UV_NO_PROJECT': '1', 'UV_MANAGED_PYTHON': '1'}
+
+    def test_uv_env_strips_untrusted_variables_and_keeps_essentials(self):
+        essentials = {
+            'HOME': str(self.home), 'USER': 'tester', 'LOGNAME': 'tester', 'LANG': 'C.UTF-8',
+            'LC_ALL': 'C.UTF-8', 'LC_CTYPE': 'en_US.UTF-8', 'PATH': '/usr/bin', 'TERM': 'xterm-256color',
+            'TMPDIR': str(self.home), 'XDG_CACHE_HOME': str(self.home / 'cache'),
+            'XDG_CONFIG_HOME': str(self.home / 'config'), 'XDG_DATA_HOME': str(self.data),
+            'XDG_RUNTIME_DIR': str(self.home / 'run'),
+            'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt', 'SSL_CERT_DIR': '/etc/ssl/certs',
+            'HTTP_PROXY': 'http://proxy.example:8080', 'HTTPS_PROXY': 'http://proxy.example:8443',
+            'NO_PROXY': 'localhost,127.0.0.1', 'ALL_PROXY': 'socks5://proxy.example:1080',
+            'http_proxy': 'http://proxy.example:8080', 'https_proxy': 'http://proxy.example:8443',
+            'no_proxy': 'localhost', 'all_proxy': 'socks5://proxy.example:1080',
+        }
+        cleaned = runtime_check.uv_env({**essentials, **self.POISONED})
+        self.assertEqual(cleaned, {**essentials, **self.FORCED})
+
+    def test_install_strips_uv_overrides_for_every_uv_call(self):
+        """A probe uv records argv, cwd and environment of both calls (uv venv, uv pip sync)."""
+        import json
+        record = self.home / 'uv-calls.jsonl'
+        uv = self.home / 'uv-env-probe'
+        uv.write_text(
+            '#!/usr/bin/python3 -I\n'
+            'import json, os, pathlib, sys\n'
+            f'record = pathlib.Path({str(record)!r})\n'
+            'with record.open("a") as fh:\n'
+            '    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")\n'
+            'if sys.argv[1] == "venv":\n'
+            '    root = pathlib.Path(sys.argv[-1])\n'
+            '    (root / "bin").mkdir(parents=True, exist_ok=True)\n'
+            '    py = root / "bin/python"\n'
+            '    py.write_text("#!/bin/sh\\nexit 0\\n")\n'
+            '    py.chmod(0o755)\n')
+        uv.chmod(0o755)
+        kept = {'HTTPS_PROXY': 'http://proxy.example:8443', 'LC_ALL': 'C.UTF-8'}
+        patcher, _ = self.private_lock()
+        with patcher, patch.dict(os.environ, {**self.POISONED, **kept}):
+            self.assertEqual(runtime_check.install(uv=str(uv)), 0)
+        self.assertTrue(runtime_check.verified())
+        calls = [json.loads(line) for line in record.read_text().splitlines()]
+        self.assertEqual([c['argv'][0] for c in calls], ['venv', 'pip'])
+        for flag in ('--no-config', '--no-project', '--managed-python'):
+            self.assertIn(flag, calls[0]['argv'])
+        for flag in ('--no-config', '--require-hashes'):
+            self.assertIn(flag, calls[1]['argv'])
+        for call in calls:
+            env = call['env']
+            for key, value in {**self.FORCED, **kept, 'HOME': str(self.home), 'XDG_DATA_HOME': str(self.data)}.items():
+                self.assertEqual(env.get(key), value, f'{key} in uv {call["argv"][0]}')
+            self.assertTrue(Path(call['cwd']).name.startswith('video-trans-setup-'))
+            self.assertNotIn('MARKER', env)                          # not allowlisted either
+            for blocked in set(self.POISONED) - set(self.FORCED):
+                self.assertNotIn(blocked, env, f'{blocked} leaked into uv {call["argv"][0]}')
+
 
 class EntryPointTests(Fixture):
     def test_exec_runs_the_runtime_only_with_a_valid_receipt(self):

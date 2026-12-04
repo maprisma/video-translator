@@ -41,6 +41,29 @@ NOT_VERIFIED = 'The runtime was installed but its receipt could not be verified;
 INSTALL_FAILED = 'Installing the runtime failed: {}'
 LOCK_CHANGED = ('requirements.lock changed while setup was running (app update?). '
                 'The runtime was not accepted for the new lock; run setup again.')
+# Minimal allowlist of inherited variables for `uv`. Every UV_*, PIP_*, PYTHON*, VIRTUAL_ENV,
+# CONDA_*, LD_* and other override is stripped so inherited variables (for example
+# UV_PYTHON_DOWNLOADS_JSON_URL, UV_PYTHON_INSTALL_MIRROR, UV_INDEX_URL, UV_CONFIG_FILE,
+# UV_INSECURE_HOST or UV_NO_VERIFY_HASHES) cannot replace uv's embedded CPython metadata/digests
+# or bypass package hash verification.
+UV_ENV_ALLOW = frozenset((
+    'HOME', 'USER', 'LOGNAME', 'LANG', 'PATH', 'TERM', 'TMPDIR',
+    'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
+    'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
+))
+
+
+def uv_env(environ=None):
+    """A clean allowlisted environment for every `uv` subprocess (LC_* kept, uv's own config,
+    project discovery and non-managed interpreters switched off)."""
+    source = os.environ if environ is None else environ
+    env = {k: v for k, v in source.items() if k in UV_ENV_ALLOW or k.startswith('LC_')}
+    env['UV_NO_CONFIG'] = '1'
+    env['UV_NO_PROJECT'] = '1'
+    env['UV_MANAGED_PYTHON'] = '1'
+    return env
 
 
 def runtime():
@@ -185,14 +208,20 @@ def install(root=None, uv='uv'):
             snapshot, digest = snapshot_lock(private)
             if not verified(root, digest):
                 discard(root)
-                # The children inherit the lock, so it stays held while any of them still runs.
-                run = dict(check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,))
+                # The children inherit the lock, so it stays held while any of them still runs,
+                # and run in a minimal allowlisted environment inside the private temp folder, so
+                # inherited UV_* / PIP_* / PYTHON* variables or project files in the caller's cwd
+                # cannot change interpreter download metadata, mirrors, indexes or hash checks.
+                run = dict(check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,),
+                           cwd=private, env=uv_env())
+                target = Path(os.path.abspath(root))
                 # Exact interpreter, uv-managed only (--managed-python): uv installs this CPython
                 # build only after checking it against the SHA256 it ships for that download.
-                subprocess.run([uv, 'venv', '--managed-python', '--python', PYTHON_VERSION, '--no-config', str(root)], **run)
+                subprocess.run([uv, 'venv', '--managed-python', '--python', PYTHON_VERSION,
+                                '--no-config', '--no-project', str(target)], **run)
                 # Exactly the snapshot's files (sha256 checked), wheels only, nothing else installed.
-                subprocess.run([uv, 'pip', 'sync', '--python', str(python(root)), '--no-config', '--require-hashes',
-                                '--only-binary', ':all:', '--reinstall', str(snapshot)], **run)
+                subprocess.run([uv, 'pip', 'sync', '--python', str(python(target)), '--no-config',
+                                '--require-hashes', '--only-binary', ':all:', '--reinstall', str(snapshot)], **run)
                 write_receipt(digest, root)
                 if not verified(root, digest):
                     print(NOT_VERIFIED, file=sys.stderr)
