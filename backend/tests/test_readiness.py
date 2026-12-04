@@ -369,7 +369,7 @@ class WhisperPinTests(unittest.TestCase):
             import hashlib   # the 0.7.5 receipt (lock hash only) no longer counts
             (runtime / '.verified-lock').write_text(hashlib.sha256((readiness.ROOT / 'requirements.lock').read_bytes()).hexdigest() + '\n')
             self.assertFalse(readiness.runtime_ready())
-            readiness.runtime_check.write_receipt()
+            readiness.runtime_check.write_receipt(readiness.runtime_check.current_digest())
             self.assertTrue(readiness.runtime_ready())
 
     def test_setup_starts_on_the_system_python(self):
@@ -389,14 +389,12 @@ class WhisperPinTests(unittest.TestCase):
 
     def test_setup_script_rebuilds_from_the_hashed_lock(self):
         script = (readiness.ROOT / 'setup.sh').read_text()
-        self.assertIn('--require-hashes', script)
-        self.assertIn('--only-binary :all:', script)
-        self.assertIn('--reinstall', script)
-        self.assertIn('uv pip sync', script)
-        self.assertIn('python_version="$("${receipt[@]}" python-version)"', script)
+        self.assertIn('/usr/bin/python3 -I "$source_dir/runtime_check.py" install', script)
+        self.assertNotIn('uv pip', script.replace('`uv pip sync', ''))   # runtime_check.install is the only installer
+        source = (readiness.ROOT / 'runtime_check.py').read_text()
+        for flag in ("'--require-hashes'", "'--only-binary', ':all:'", "'--reinstall'", "'pip', 'sync'", "'--managed-python'"):
+            self.assertIn(flag, source)
         self.assertEqual(readiness.runtime_check.PYTHON_VERSION, '3.12.14')
-        self.assertIn('"${receipt[@]}" write-receipt', script)
-        self.assertIn('--managed-python', script)
 
     def test_package_install_has_a_deadline(self):
         import subprocess

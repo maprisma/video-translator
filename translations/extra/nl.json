@@ -277,5 +277,9 @@
   "Choose a multilingual Whisper model for automatic language detection, or set the source to en.": "Kies een meertalig Whisper-model voor automatische taalherkenning, of zet de brontaal op en.",
   "Press Set up now in the Maprisma Video Translator panel menu to install Whisper.": "Druk in het paneelmenu van Maprisma Video Translator op Nu instellen om Whisper te installeren.",
   "The Maprisma Video Translator socket belongs to another user account; refusing to use it.": "De socket van Maprisma Video Translator hoort bij een ander gebruikersaccount; hij wordt niet gebruikt.",
-  "{0} is not a private folder of yours; set XDG_RUNTIME_DIR or remove it.": "{0} is geen privémap van jou; stel XDG_RUNTIME_DIR in of verwijder hem."
+  "{0} is not a private folder of yours; set XDG_RUNTIME_DIR or remove it.": "{0} is geen privémap van jou; stel XDG_RUNTIME_DIR in of verwijder hem.",
+  "Maprisma Video Translator setup is already running (window or terminal). Wait until it has finished, then try again.": "Het instellen van Maprisma Video Translator loopt al (venster of terminal). Wacht tot het klaar is en probeer het dan opnieuw.",
+  "The runtime was installed but its receipt could not be verified; run setup again.": "De uitvoeromgeving is geïnstalleerd, maar het ontvangstbewijs kon niet worden gecontroleerd; voer het instellen opnieuw uit.",
+  "Installing the runtime failed: {0}": "Installeren van de uitvoeromgeving mislukt: {0}",
+  "requirements.lock changed while setup was running (app update?). The runtime was not accepted for the new lock; run setup again.": "requirements.lock is tijdens het instellen gewijzigd (app-update?). De uitvoeromgeving is niet geaccepteerd voor het nieuwe bestand; voer het instellen opnieuw uit."
 }

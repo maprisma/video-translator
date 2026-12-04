@@ -2,7 +2,10 @@
 matches the current lock (runtime_check.py, bridge.sh, setup.sh, bridge.py, gui.py).
 Every test uses a temporary HOME/XDG_DATA_HOME with a fake runtime whose "python" only leaves a
 marker file, so nothing real is started. Runs on the system Python."""
+from contextlib import redirect_stderr
+import fcntl
 import hashlib
+import io
 import os
 from pathlib import Path
 import stat
@@ -41,7 +44,7 @@ class Fixture(unittest.TestCase):
         python.write_text(FAKE_PYTHON)
         python.chmod(0o755)
         if receipt:
-            runtime_check.write_receipt()
+            runtime_check.write_receipt(runtime_check.current_digest())
         return python
 
     def run_script(self, *args, path=None):
@@ -86,7 +89,7 @@ class ReceiptTests(Fixture):
         receipt.symlink_to(real)
         self.assertFalse(runtime_check.verified())
         receipt.unlink()
-        runtime_check.write_receipt()
+        runtime_check.write_receipt(runtime_check.current_digest())
         moved = self.home / 'moved-runtime'
         self.runtime.rename(moved)
         self.runtime.symlink_to(moved)
@@ -102,6 +105,104 @@ class ReceiptTests(Fixture):
         self.assertFalse(runtime_check.verified())
 
 
+class InstallTests(Fixture):
+    """runtime_check.install(): one lock snapshot for install and receipt, one setup at a time."""
+
+    def fake_uv(self, during_sync=''):
+        """A uv stub: `venv DIR` makes a fake runtime (noting whether a receipt was left), `pip sync
+        ... FILE` copies FILE to synced.lock, then runs during_sync (bash)."""
+        uv = self.home / 'uv'
+        uv.write_text(
+            '#!/bin/bash\nset -e\n'
+            'if [[ $1 == venv ]]; then dir="${@: -1}"; [[ -e $dir/.verified-runtime ]] && touch "$HOME/receipt-left"; '
+            'mkdir -p "$dir/bin"; printf \'#!/bin/sh\\nexit 0\\n\' > "$dir/bin/python"; chmod 755 "$dir/bin/python"; fi\n'
+            'if [[ $1 == pip ]]; then cp -- "${@: -1}" "$HOME/synced.lock"; printf "%s\\n" "${@: -1}" > "$HOME/synced.path"; '
+            + during_sync + '\nfi\n')
+        uv.chmod(0o755)
+        return str(uv)
+
+    def private_lock(self):
+        """A writable copy of requirements.lock standing in for the app's own."""
+        lock = self.home / 'requirements.lock'
+        lock.write_bytes(runtime_check.LOCK.read_bytes())
+        return patch.object(runtime_check, 'LOCK', lock), lock
+
+    def test_install_uses_one_snapshot_for_install_and_receipt(self):
+        patcher, lock = self.private_lock()
+        with patcher:
+            self.assertEqual(runtime_check.install(uv=self.fake_uv()), 0)
+            snapshot = Path((self.home / 'synced.path').read_text().strip())
+            self.assertNotEqual(snapshot, lock)                     # never the live lock file
+            self.assertFalse(snapshot.exists())                      # private copy, removed afterwards
+            self.assertEqual((self.home / 'synced.lock').read_bytes(), lock.read_bytes())
+            self.assertTrue(runtime_check.verified())
+
+    def test_lock_changed_mid_setup_is_not_certified(self):
+        patcher, lock = self.private_lock()
+        old = hashlib.sha256(lock.read_bytes()).hexdigest()
+        # An app update replaces requirements.lock while `uv pip sync` installs the old one.
+        with patcher, redirect_stderr(io.StringIO()) as err:
+            code = runtime_check.install(uv=self.fake_uv(f'printf "newpkg==1.0 --hash=sha256:{"1" * 64}\\n" >> {lock}'))
+            self.assertEqual(code, 1)
+            self.assertIn('changed while setup was running', err.getvalue())
+            self.assertEqual(hashlib.sha256((self.home / 'synced.lock').read_bytes()).hexdigest(), old)
+            receipt = (self.runtime / runtime_check.RECEIPT).read_text()
+            self.assertIn(f'lock={old} ', receipt)                  # names what was installed ...
+            self.assertFalse(runtime_check.verified())               # ... so the new lock is not certified
+            self.assertNotIn('newpkg', (self.home / 'synced.lock').read_text())
+
+    def test_old_receipt_is_gone_before_the_install_starts(self):
+        self.build_runtime()
+        patcher, lock = self.private_lock()
+        with patcher:
+            lock.write_text(lock.read_text() + '# updated\n')       # the runtime's receipt is now stale
+            with self.assertRaises(subprocess.CalledProcessError):
+                runtime_check.install(uv=self.fake_uv('exit 1'))
+        self.assertFalse((self.home / 'receipt-left').exists())
+        self.assertFalse((self.runtime / runtime_check.RECEIPT).exists())
+
+    def test_link_in_the_runtimes_place_is_removed_not_followed(self):
+        elsewhere = self.home / 'elsewhere'; elsewhere.mkdir()
+        (elsewhere / 'keep').write_text('x')
+        self.runtime.parent.mkdir(parents=True)
+        self.runtime.symlink_to(elsewhere)
+        patcher, _ = self.private_lock()
+        with patcher:
+            self.assertEqual(runtime_check.install(uv=self.fake_uv()), 0)
+        self.assertTrue((elsewhere / 'keep').exists())
+        self.assertFalse(self.runtime.is_symlink())
+        self.assertTrue(runtime_check.verified())
+
+    def test_second_setup_is_refused_while_one_runs(self):
+        (self.data / 'video-trans').mkdir(parents=True)
+        fd = os.open(str(self.data / 'video-trans' / runtime_check.SETUP_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            uv = self.fake_uv()
+            with self.assertRaises(runtime_check.SetupBusy):
+                runtime_check.install(uv=uv)
+            self.assertFalse((self.home / 'synced.path').exists())   # nothing installed or removed
+            result = subprocess.run(['/usr/bin/python3', '-I', str(ROOT / 'runtime_check.py'), 'install'],
+                                    env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 4)
+            self.assertIn('already running', result.stderr)
+        finally:
+            os.close(fd)
+
+    def test_setup_sh_started_during_a_running_setup_is_refused(self):
+        """Terminal setup.sh while another setup.sh (as guided setup runs it) is inside uv pip sync."""
+        fake_bin = self.home / 'bin'; fake_bin.mkdir()
+        for name in ('ffmpeg', 'pactl'):
+            (fake_bin / name).write_text('#!/bin/sh\nexit 0\n'); (fake_bin / name).chmod(0o755)
+        second = f'bash {ROOT / "setup.sh"} > "$HOME/second.out" 2>&1 && echo 0 > "$HOME/second.code" || echo $? > "$HOME/second.code"'
+        (fake_bin / 'uv').symlink_to(self.fake_uv(second))
+        result = self.run_script(str(ROOT / 'setup.sh'), path=f'{fake_bin}:/usr/bin')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / 'second.code').read_text().strip(), '4')
+        self.assertIn('already running', (self.home / 'second.out').read_text())
+        self.assertTrue(runtime_check.verified())                   # the first setup finished normally
+
+
 class EntryPointTests(Fixture):
     def test_exec_runs_the_runtime_only_with_a_valid_receipt(self):
         self.build_runtime(receipt=False)
@@ -110,7 +211,7 @@ class EntryPointTests(Fixture):
         self.assertEqual(result.returncode, 3)
         self.assertIn('one-time setup', result.stderr)
         self.assertFalse(self.marker.exists())
-        runtime_check.write_receipt()
+        runtime_check.write_receipt(runtime_check.current_digest())
         result = subprocess.run(['/usr/bin/python3', '-I', str(ROOT / 'runtime_check.py'), 'exec', 'x.py', 'a'],
                                 env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -130,7 +231,7 @@ class EntryPointTests(Fixture):
             with self.assertRaisesRegex(RuntimeError, 'one-time setup'):
                 bridge.send(dict(action='start'))
             popen.assert_not_called()
-            runtime_check.write_receipt()
+            runtime_check.write_receipt(runtime_check.current_digest())
             with patch.object(bridge.time, 'monotonic', side_effect=[0, 100]), self.assertRaises(RuntimeError):
                 bridge.send(dict(action='start'))
         self.assertEqual(popen.call_args.args[0][0], str(self.runtime / 'bin/python'))

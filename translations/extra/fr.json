@@ -277,5 +277,9 @@
   "Choose a multilingual Whisper model for automatic language detection, or set the source to en.": "Choisissez un modèle Whisper multilingue pour la détection automatique de la langue, ou réglez la source sur en.",
   "Press Set up now in the Maprisma Video Translator panel menu to install Whisper.": "Appuyez sur Configurer maintenant dans le menu du panneau de Maprisma Video Translator pour installer Whisper.",
   "The Maprisma Video Translator socket belongs to another user account; refusing to use it.": "Le socket de Maprisma Video Translator appartient à un autre compte utilisateur ; il n'est pas utilisé.",
-  "{0} is not a private folder of yours; set XDG_RUNTIME_DIR or remove it.": "{0} n'est pas un dossier privé à vous ; définissez XDG_RUNTIME_DIR ou supprimez-le."
+  "{0} is not a private folder of yours; set XDG_RUNTIME_DIR or remove it.": "{0} n'est pas un dossier privé à vous ; définissez XDG_RUNTIME_DIR ou supprimez-le.",
+  "Maprisma Video Translator setup is already running (window or terminal). Wait until it has finished, then try again.": "La configuration de Maprisma Video Translator est déjà en cours (fenêtre ou terminal). Attendez qu'elle se termine, puis réessayez.",
+  "The runtime was installed but its receipt could not be verified; run setup again.": "L'environnement a été installé mais son reçu n'a pas pu être vérifié ; relancez la configuration.",
+  "Installing the runtime failed: {0}": "L'installation de l'environnement a échoué : {0}",
+  "requirements.lock changed while setup was running (app update?). The runtime was not accepted for the new lock; run setup again.": "requirements.lock a changé pendant la configuration (mise à jour de l'app ?). L'environnement n'a pas été accepté pour le nouveau fichier ; relancez la configuration."
 }

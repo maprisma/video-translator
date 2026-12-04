@@ -1,23 +1,30 @@
-"""The private runtime's receipt, checked before anything runs the runtime's Python.
+"""The private runtime's receipt, checked before anything runs the runtime's Python, and the
+one place that builds the runtime.
 
-setup.sh writes the receipt (write_receipt) only after a complete hashed install into a fresh
-runtime. It names the current requirements.lock's SHA256, the exact CPython version and the
-runtime folder. verified() accepts the runtime only when the receipt is a regular file of this
-user, read without following a link, whose text is exactly that line for the current lock; an
-old, partly built or foreign runtime never runs. Without it, setup and status run on the system
-Python (SYSTEM_PYTHON); the caption controller and its worker need the verified runtime.
+install() (setup.sh, which guided setup from the menu, the settings window and `video-trans
+setup` all run) holds an exclusive lock for the whole build, reads requirements.lock once into a
+private read-only snapshot, deletes the old receipt and runtime, installs exactly that snapshot
+and writes the receipt from the snapshot's SHA256. The receipt names that SHA256, the exact
+CPython version and the runtime folder. verified() accepts the runtime only when the receipt is
+a regular file of this user, read without following a link, whose text is exactly that line for
+the current lock; an old, partly built or foreign runtime, or one built from a lock that changed
+meanwhile, never runs. Without it, setup and status run on the system Python (SYSTEM_PYTHON);
+the caption controller and its worker need the verified runtime.
 
 Standard library only and no imports from this folder, so `/usr/bin/python3 -I runtime_check.py`
 works before the runtime exists:
   check            exit 0 when the runtime is verified, else 1
-  python-version   the CPython version setup.sh installs
-  write-receipt    (setup.sh) write the receipt for the runtime just built, then check it
+  install          (setup.sh) build the runtime unless it is verified; exit 4 when another
+                   setup holds the lock
   exec SCRIPT ...  run SCRIPT on the verified runtime's Python; exit 3 when it is not verified
 """
+import fcntl
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -27,7 +34,13 @@ ROOT = Path(__file__).resolve().parent
 LOCK = ROOT / 'requirements.lock'
 RECEIPT = '.verified-runtime'
 RECEIPT_LIMIT = 4096
+SETUP_LOCK = '.setup.lock'   # in the runtime's parent folder, shared by every setup
 NEEDS_SETUP = 'Maprisma Video Translator needs its one-time setup first. Press Set up now, or run video-trans setup.'
+SETUP_RUNNING = 'Maprisma Video Translator setup is already running (window or terminal). Wait until it has finished, then try again.'
+NOT_VERIFIED = 'The runtime was installed but its receipt could not be verified; run setup again.'
+INSTALL_FAILED = 'Installing the runtime failed: {}'
+LOCK_CHANGED = ('requirements.lock changed while setup was running (app update?). '
+                'The runtime was not accepted for the new lock; run setup again.')
 
 
 def runtime():
@@ -39,9 +52,15 @@ def python(root=None):
     return (root or runtime()) / 'bin/python'
 
 
-def expected(root=None):
-    """The receipt line for the current lock, interpreter version and runtime folder."""
-    digest = hashlib.sha256(LOCK.read_bytes()).hexdigest()
+def current_digest():
+    """SHA256 of requirements.lock as it is now (what the startup checks compare against)."""
+    return hashlib.sha256(LOCK.read_bytes()).hexdigest()
+
+
+def expected(root=None, digest=None):
+    """The receipt line for a lock digest (default: the current lock), the interpreter version
+    and the runtime folder."""
+    digest = digest or current_digest()
     return f'video-trans-runtime lock={digest} python={PYTHON_VERSION} path={root or runtime()}\n'
 
 
@@ -64,16 +83,17 @@ def read_receipt(root=None):
         os.close(fd)
 
 
-def verified(root=None):
-    """The runtime folder is a real folder of this user, its receipt matches the current lock
-    exactly and its interpreter is executable. Nothing of the runtime is executed here."""
+def verified(root=None, digest=None):
+    """The runtime folder is a real folder of this user, its receipt matches the lock (default:
+    the current one) exactly and its interpreter is executable. Nothing of the runtime is
+    executed here."""
     root = root or runtime()
     try:
         info = os.lstat(root)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
             return False
         data = read_receipt(root)
-        if data is None or data != expected(root).encode():
+        if data is None or data != expected(root, digest).encode():
             return False
         exe = python(root)
         return exe.is_file() and os.access(exe, os.X_OK)
@@ -81,13 +101,14 @@ def verified(root=None):
         return False
 
 
-def write_receipt(root=None):
-    """Written by setup.sh after `uv pip sync` succeeded: a fresh private file renamed into place."""
+def write_receipt(digest, root=None):
+    """Written by install() after `uv pip sync` of the snapshot with this digest succeeded: a
+    fresh private file renamed into place."""
     root = root or runtime()
     fd, temporary = tempfile.mkstemp(prefix=RECEIPT + '.', dir=root)
     try:
         with os.fdopen(fd, 'w') as handle:
-            handle.write(expected(root))
+            handle.write(expected(root, digest))
         os.replace(temporary, root / RECEIPT)
     except BaseException:
         try:
@@ -97,23 +118,117 @@ def write_receipt(root=None):
         raise
 
 
+class SetupBusy(RuntimeError):
+    pass
+
+
+def setup_lock(root):
+    """Exclusive, non-blocking flock on <runtime parent>/.setup.lock, a private regular file of
+    this user in a real folder of this user. Returns the open descriptor; raises SetupBusy.
+    The Video Trans plugin uses the same runtime folder and lock, so its setup and this app's
+    never build the runtime at the same time either."""
+    parent = root.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f'Refusing {parent}: not a folder of this user.')
+    fd = os.open(str(parent / SETUP_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError('Refusing a setup lock that is not a private regular file.')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise SetupBusy(SETUP_RUNNING)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def snapshot_lock(folder):
+    """requirements.lock read exactly once: its bytes go to a read-only file in a private folder
+    and its SHA256 is taken from the same bytes. Returns (snapshot path, digest)."""
+    data = LOCK.read_bytes()
+    path = Path(folder) / 'requirements.lock'
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400)
+    with os.fdopen(fd, 'wb') as handle:
+        handle.write(data)
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def discard(root):
+    """Receipt first, then the rest: a runtime being rebuilt is never certified. A link or file
+    where the runtime belongs is removed itself, never followed."""
+    try:
+        info = os.lstat(root)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        os.unlink(root)
+        return
+    try:
+        os.unlink(root / RECEIPT)
+    except FileNotFoundError:
+        pass
+    shutil.rmtree(root)
+
+
+def install(root=None, uv='uv'):
+    """Builds the runtime unless it is verified for the lock snapshot, under the setup lock.
+    Returns 0 (ready), 1 (failed or the lock changed meanwhile); raises SetupBusy."""
+    root = root or runtime()
+    lock_fd = setup_lock(root)
+    try:
+        with tempfile.TemporaryDirectory(prefix='video-trans-setup-') as private:
+            snapshot, digest = snapshot_lock(private)
+            if not verified(root, digest):
+                discard(root)
+                # The children inherit the lock, so it stays held while any of them still runs.
+                run = dict(check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,))
+                # Exact interpreter, uv-managed only (--managed-python): uv installs this CPython
+                # build only after checking it against the SHA256 it ships for that download.
+                subprocess.run([uv, 'venv', '--managed-python', '--python', PYTHON_VERSION, '--no-config', str(root)], **run)
+                # Exactly the snapshot's files (sha256 checked), wheels only, nothing else installed.
+                subprocess.run([uv, 'pip', 'sync', '--python', str(python(root)), '--no-config', '--require-hashes',
+                                '--only-binary', ':all:', '--reinstall', str(snapshot)], **run)
+                write_receipt(digest, root)
+                if not verified(root, digest):
+                    print(NOT_VERIFIED, file=sys.stderr)
+                    return 1
+        if not verified(root):
+            print(LOCK_CHANGED, file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        os.close(lock_fd)
+
+
 def main(argv):
     args = argv[1:]
     if args == ['check']:
         return 0 if verified() else 1
-    if args == ['python-version']:
-        print(PYTHON_VERSION)
-        return 0
-    if args == ['write-receipt']:
-        write_receipt()
-        return 0 if verified() else 1
+    if args == ['install']:
+        try:
+            return install()
+        except SetupBusy as exc:
+            print(exc, file=sys.stderr)
+            return 4
+        except subprocess.CalledProcessError as exc:
+            step = 'uv pip sync' if exc.cmd[1] == 'pip' else 'uv venv'
+            print(INSTALL_FAILED.format(f'{step} exited with {exc.returncode}.'), file=sys.stderr)
+            return 1
+        except (OSError, RuntimeError) as exc:
+            print(INSTALL_FAILED.format(exc), file=sys.stderr)
+            return 1
     if len(args) >= 2 and args[0] == 'exec':
         if not verified():
             print(NEEDS_SETUP, file=sys.stderr)
             return 3
         exe = str(python())
         os.execv(exe, [exe, *args[1:]])
-    print('usage: runtime_check.py check | python-version | write-receipt | exec SCRIPT [ARGS...]', file=sys.stderr)
+    print('usage: runtime_check.py check | install | exec SCRIPT [ARGS...]', file=sys.stderr)
     return 2
 
 
