@@ -286,7 +286,7 @@ def provider_step(settings, key_ready):
     fixes.append(online)
     problem = (f'{kind} is not installed or has no user service. ' +
                ('Use ' + other + ', which is installed.' if len(fixes) > 1 else
-                'Install llama.cpp or Ollama for local translation, or connect an online provider.'))
+                'Install llama.cpp or Ollama, or connect an online provider.'))
     return step('provider', 'Translation provider', problem, fixes)
 
 

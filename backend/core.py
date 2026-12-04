@@ -351,16 +351,20 @@ def is_loopback_host(host):
 
 def endpoint_destination(url):
     """Where recognised text sent to this endpoint goes, for the provider and the panel:
-    host, loopback (stays on this computer), encrypted (https) and problem, the reason nothing
-    may be sent there ('' when it may). A remote endpoint must use HTTPS."""
+    host, address (host:port, shown before anything is sent), loopback (a server on this
+    computer: allowed over plain HTTP and checked to be the user's own listener; no promise
+    that the text stays here, the server may pass it on), encrypted (https) and problem, the
+    reason nothing may be sent there ('' when it may). A remote endpoint must use HTTPS."""
     try:
         parsed = urlparse(str(url or '').strip().rstrip('/'))
         host, scheme = parsed.hostname or '', parsed.scheme.lower()
         if parsed.port == 0:   # a malformed port raises here; port 0 is no server
             raise ValueError('port 0')
     except ValueError:
-        return dict(host='', loopback=False, encrypted=False, problem='The server address is not a valid URL.')
+        return dict(host='', address='', loopback=False, encrypted=False, problem='The server address is not a valid URL.')
     loopback, encrypted = is_loopback_host(host), scheme == 'https'
+    port = parsed.port if parsed.port is not None else (443 if encrypted else 80)
+    address = f"{'[' + host + ']' if ':' in host else host}:{port}" if host else ''
     if scheme not in ('http', 'https') or not host or '@' in parsed.netloc:
         problem = 'The server address must be an http:// or https:// URL without credentials.'
     elif not loopback and not encrypted:
@@ -368,7 +372,7 @@ def endpoint_destination(url):
                    'remote server, or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.')
     else:
         problem = ''
-    return dict(host=host, loopback=loopback, encrypted=encrypted, problem=problem)
+    return dict(host=host, address=address, loopback=loopback, encrypted=encrypted, problem=problem)
 
 
 def loopback_listeners(port, proc='/proc/net'):
@@ -415,7 +419,7 @@ class Provider:
         self.settings = settings
         self.kind = settings['provider']
         self.url = str(settings.get('endpoint') or '').strip().rstrip('/')   # as endpoint_destination reads it
-        # Checked before anything is sent: text (and a token) leaves this computer only over HTTPS.
+        # Checked before anything is sent: text (and a token) goes to another computer only over HTTPS.
         destination = endpoint_destination(self.url)
         if destination['problem']:
             raise ValueError(destination['problem'])

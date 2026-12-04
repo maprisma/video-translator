@@ -163,16 +163,24 @@ List<Map> failedChecks(Json state) =>
 
 /// Backend check details can be a bare model name or language value.
 /// Where recognised text goes, from the backend's `destination` (core.endpoint_destination):
-/// a loopback address keeps it on this computer, any other host gets it only over HTTPS, and
-/// `problem` says why nothing is sent. Empty when the state has no destination.
+/// its address (host:port), over HTTPS for any other computer, and always that the server may
+/// pass it on (no server is promised to keep it on this computer); `problem` says why nothing
+/// is sent. Empty when the state has no destination.
 String destinationNote(Object? destination) {
   if (destination is! Map) return '';
   final host = '${destination['host'] ?? ''}';
+  final address = '${destination['address'] ?? ''}'.isEmpty ? host : '${destination['address']}';
   final problem = '${destination['problem'] ?? ''}';
   if (problem.isNotEmpty) return tr(problem);
-  if (destination['loopback'] == true) return trf('Recognised text stays on this computer ({0}).', [host]);
-  if (destination['encrypted'] == true) return trf('Recognised text is sent to {0} (encrypted, HTTPS).', [host]);
-  return '';
+  final String where;
+  if (destination['loopback'] == true) {
+    where = trf('Recognised text goes to {0}.', [address]);
+  } else if (destination['encrypted'] == true) {
+    where = trf('Recognised text is sent to {0} (encrypted, HTTPS).', [address]);
+  } else {
+    return '';
+  }
+  return '$where ${tr('The server there may pass it on to other services (for example a cloud model); Maprisma Video Translator cannot check this.')}';
 }
 
 String checkDetail(Map check, Json settings) {

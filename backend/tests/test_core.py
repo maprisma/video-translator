@@ -404,8 +404,9 @@ class HostileProviderTests(unittest.TestCase):
 
 
 class EndpointDestinationTests(unittest.TestCase):
-    """Recognised text stays on this computer only for a loopback endpoint; anything else is
-    remote and must use HTTPS, refused before any text is sent."""
+    """A loopback endpoint may use plain HTTP (no promise that text stays there: the server may
+    pass it on); anything else is remote and must use HTTPS, refused before any text is sent.
+    Every destination names its host:port."""
 
     @staticmethod
     def resolving(*addresses):
@@ -438,7 +439,10 @@ class EndpointDestinationTests(unittest.TestCase):
         self.assertIn('unencrypted HTTP', plain['problem'])
         self.assertIn('gpu-box.lan', plain['problem'])
         tls = endpoint_destination('https://gpu-box.lan:11434/')
-        self.assertEqual(tls, dict(host='gpu-box.lan', loopback=False, encrypted=True, problem=''))
+        self.assertEqual(tls, dict(host='gpu-box.lan', address='gpu-box.lan:11434', loopback=False, encrypted=True, problem=''))
+        self.assertEqual(endpoint_destination('https://api.example.com/v1')['address'], 'api.example.com:443')
+        self.assertEqual(endpoint_destination('http://127.0.0.1:11434')['address'], '127.0.0.1:11434')
+        self.assertEqual(endpoint_destination('http://[::1]:8080/v1')['address'], '[::1]:8080')
         for bad in ('ftp://gpu-box.lan', 'https://user:pw@gpu-box.lan', 'https://:pw@gpu-box.lan', 'gpu-box.lan:8080',
                     'http://127.0.0.1:99999', '', None):
             with self.subTest(url=bad):

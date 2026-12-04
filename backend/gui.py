@@ -244,7 +244,8 @@ class Window(QMainWindow):
                               ('Border thickness', self.border_width),
                               ('Retained caption paragraphs', self.history)]:
             self.form.addRow(label, widget)
-        hint = QLabel('Recognized text goes to the endpoint: it stays on this computer only for a loopback address; any other server must use HTTPS.\n'
+        hint = QLabel('Recognized text goes to the endpoint, which may pass it on to other services (for example a cloud model); '
+                      'Maprisma Video Translator cannot check this. A server on another computer must use HTTPS.\n'
                       'Authentication accepts API keys or existing bearer tokens; browser OAuth login is not included.\n'
                       'Each caption expires after the selected display duration.')
         hint.setWordWrap(True)

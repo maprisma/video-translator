@@ -51,8 +51,8 @@ void main() {
       'refused endpoint template, host preserved',
     );
     check(
-      trf('Recognised text stays on this computer ({0}).', ['::1']) ==
-          'Erkannter Text bleibt auf diesem Computer (::1).',
+      trf('Recognised text goes to {0}.', ['[::1]:8080']) ==
+          'Erkannter Text geht an [::1]:8080.',
       'destination note',
     );
     check(

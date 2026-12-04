@@ -16,15 +16,22 @@ void main() {
     expect(parseBridgeOutput('[1]').containsKey('error'), isTrue);
   });
 
-  test('destination note: loopback stays here, remote only over HTTPS, a problem is shown as is', () {
+  test('destination note: names the address and that the server may pass it on; a problem as is', () {
     final language = interfaceLanguage;
     interfaceLanguage = 'en';
     addTearDown(() => interfaceLanguage = language);
     expect(destinationNote(null), '');
+    const further = ' The server there may pass it on to other services (for example a cloud model); '
+        'Maprisma Video Translator cannot check this.';
+    expect(destinationNote({'host': '127.0.0.1', 'address': '127.0.0.1:11434', 'loopback': true, 'encrypted': false, 'problem': ''}),
+        'Recognised text goes to 127.0.0.1:11434.$further');
+    expect(destinationNote({'host': 'api.example.com', 'address': 'api.example.com:443', 'loopback': false, 'encrypted': true, 'problem': ''}),
+        'Recognised text is sent to api.example.com:443 (encrypted, HTTPS).$further');
+    // An older state without an address still names the host.
     expect(destinationNote({'host': '127.0.0.1', 'loopback': true, 'encrypted': false, 'problem': ''}),
-        'Recognised text stays on this computer (127.0.0.1).');
-    expect(destinationNote({'host': 'api.example.com', 'loopback': false, 'encrypted': true, 'problem': ''}),
-        'Recognised text is sent to api.example.com (encrypted, HTTPS).');
+        'Recognised text goes to 127.0.0.1.$further');
+    expect(destinationNote({'host': '127.0.0.1', 'loopback': true, 'encrypted': false, 'problem': ''}),
+        isNot(contains('stays')));
     const refused = 'Refusing to send recognised text to 192.168.1.5 over unencrypted HTTP. Use https:// for a '
         'remote server, or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.';
     expect(destinationNote({'host': '192.168.1.5', 'loopback': false, 'encrypted': false, 'problem': refused}), refused);
