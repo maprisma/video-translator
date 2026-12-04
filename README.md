@@ -31,7 +31,7 @@ Add **Maprisma Video Translator** in **COSMIC Settings → Desktop → Panel →
 4. If llama.cpp is not running and has no user service, the menu offers Ollama or an online provider.
 5. **Choose a model automatically** picks an installed text model for the target language.
 
-The local translation server is started and stopped with `systemctl --user` (`llama-server.service` / `ollama.service`) when such a user unit exists; for Ollama without a user unit, `ollama serve` is started for the session. On Hyprland the caption window's position is restored with `hyprctl eval`.
+The local translation server is started and stopped with `systemctl --user` (`llama-server.service` / `ollama.service`) when such a user unit exists; for Ollama without a user unit, `ollama serve` is started for the session. On Hyprland the Maprisma Video Translator window's position is restored with `hyprctl eval`.
 
 ## Use
 
