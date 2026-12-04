@@ -247,7 +247,7 @@ impl Tray {
             ICON.into(),
             vec![],
             tr("Maprisma Video Translator"),
-            model::status(&self.state.lock().await.value),
+            model::tooltip(&self.state.lock().await.value),
         )
     }
     #[zbus(property)]
@@ -265,12 +265,9 @@ impl Tray {
             toggle: true,
         });
     }
-    fn secondary_activate(&self, _x: i32, _y: i32) {
-        let _ = self.tx.send(model::Action {
-            requests: vec![json!({"action":"toggle"})],
-            window: false,
-            toggle: false,
-        });
+    async fn secondary_activate(&self, _x: i32, _y: i32) {
+        let action = model::secondary_action(&self.state.lock().await.value);
+        let _ = self.tx.send(action);
     }
     fn context_menu(&self, _x: i32, _y: i32) {} // The host displays the exported Menu.
     fn scroll(&self, _delta: i32, _orientation: String) {}
@@ -289,11 +286,14 @@ async fn publish(
 ) -> zbus::Result<()> {
     let mut s = state.lock().await;
     let before = model::menu(&s.value, s.busy);
+    let before_tip = model::tooltip(&s.value);
     let old_status = flag(&s.value, "running");
     s.value = value;
     s.busy = busy;
     let language = i18n::language();
-    let changed = s.language != language || before != model::menu(&s.value, s.busy);
+    let changed = s.language != language
+        || before != model::menu(&s.value, s.busy)
+        || before_tip != model::tooltip(&s.value);
     s.language = language;
     if changed {
         s.revision = s.revision.wrapping_add(1);
@@ -445,13 +445,33 @@ mod tests {
     async fn left_click_toggles_the_window_middle_click_captions() {
         let state = Arc::new(Mutex::new(State { value: Value::Null, busy: false, revision: 1, language: i18n::language() }));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let tray = Tray { state, tx };
+        let tray = Tray { state: state.clone(), tx };
         tray.activate(0, 0);
         assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: true });
-        tray.secondary_activate(0, 0);
+        // Before state/destination is loaded, middle click opens the window instead of starting blind.
+        tray.secondary_activate(0, 0).await;
+        assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: false });
+        // Once state and destination are loaded and ready, middle click toggles captions.
+        state.lock().await.value = json!({
+            "settings": {"provider": "Ollama"},
+            "steps": [{"id": "runtime", "ok": true}],
+            "destination": {
+                "provider": "Ollama",
+                "host": "127.0.0.1",
+                "address": "127.0.0.1:11434",
+                "loopback": true,
+                "encrypted": false,
+                "problem": ""
+            }
+        });
+        tray.secondary_activate(0, 0).await;
         let middle = rx.try_recv().unwrap();
         assert_eq!(middle.requests, vec![json!({"action":"toggle"})]);
         assert!(!middle.window);
+        // While running, middle click stops captions.
+        state.lock().await.value["running"] = json!(true);
+        tray.secondary_activate(0, 0).await;
+        assert_eq!(rx.try_recv().unwrap().requests, vec![json!({"action":"stop"})]);
     }
 
     #[tokio::test]

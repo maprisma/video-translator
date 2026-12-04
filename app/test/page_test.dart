@@ -32,6 +32,10 @@ Json readyState({bool running = false}) => {
       'running': running,
       'overlay': running,
       'status': running ? 'Listening' : 'Ready',
+      'destination': {
+        'provider': 'llama.cpp', 'host': '127.0.0.1', 'address': '127.0.0.1:8080',
+        'loopback': true, 'encrypted': false, 'problem': '',
+      },
       'shortcuts': true,
     };
 
@@ -103,5 +107,23 @@ void main() {
     await tester.tap(find.text('Stop'));
     await tester.pumpAndSettle();
     expect(bridge.sent.last, {'action': 'stop'});
+  });
+
+  testWidgets('destination note with provider, address and forwarding warning appears next to Start and in Translation server', (tester) async {
+    final bridge = FakeBridge(readyState());
+    // Default window size (680x860): Start and the destination note must both be visible without scrolling.
+    tester.view.physicalSize = const Size(680, 860);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(home: TranslatorPage(bridge: bridge, pollInterval: const Duration(hours: 1))));
+    await tester.pumpAndSettle();
+    const expected = 'Recognised text goes to llama.cpp at 127.0.0.1:8080. '
+        'The server there may pass it on to other services (for example a cloud model); '
+        'Maprisma Video Translator cannot check this.';
+    final startPos = tester.getTopLeft(find.text('Start'));
+    final notePos = tester.getTopLeft(find.text(expected).first);
+    expect(startPos.dy, lessThan(860));
+    expect(notePos.dy, lessThan(860));
+    expect((notePos.dy - startPos.dy).abs(), lessThan(120));
   });
 }

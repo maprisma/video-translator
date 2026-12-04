@@ -283,6 +283,7 @@ class _TranslatorPageState extends State<TranslatorPage> {
     final stopping = _state['stopping'] == true;
     final checks = (_state['checks'] is List ? _state['checks'] as List : const []).whereType<Map>().toList();
     final anyError = checks.any((c) => c['status'] == 'error');
+    final destination = destinationNote(_state['destination'], provider: _settings['provider'] as String?);
     return PrefGroup(children: [
       Padding(
         padding: const EdgeInsets.all(AppSpace.md),
@@ -318,6 +319,12 @@ class _TranslatorPageState extends State<TranslatorPage> {
               Padding(
                 padding: const EdgeInsets.only(top: AppSpace.sm),
                 child: Text(tr(status),
+                    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+              ),
+            if (destination.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: AppSpace.xs),
+                child: Text(destination,
                     style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
               ),
           ],
@@ -469,7 +476,7 @@ class _TranslatorPageState extends State<TranslatorPage> {
       child: PrefGroup(
         title: tr('Translation server'),
         description: [
-          destinationNote(_state['destination']),
+          destinationNote(_state['destination'], provider: _settings['provider'] as String?),
           tr('Only recognised text is sent to it, never audio. Online providers may charge your account.'),
         ].where((line) => line.isNotEmpty).join('\n'),
         children: [

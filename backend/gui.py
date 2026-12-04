@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QScrollArea,
     QPushButton, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from core import (CONFIG, LANGUAGES, endpoint_destination, load_tokens, peer_fd_is_me, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
+from core import (CONFIG, LANGUAGES, destination_hint, endpoint_destination, load_tokens, peer_fd_is_me, MAX_CAPTION_CHARS, ACCENTS, HEX_COLOR, auto_bright, caption_colors, clean_model_ids, load_settings, read_theme,
                   save_json, text_color_options, valid_text_color)
 import runtime_check
 
@@ -183,7 +183,7 @@ class Window(QMainWindow):
         self.model.setCurrentText(self.settings['model'])
         refresh = QPushButton('Start provider / refresh models')
         refresh.clicked.connect(self.refresh_models)
-        suggest = QPushButton('Auto-select local model for target language')
+        suggest = QPushButton('Choose a model automatically for target language')
         suggest.clicked.connect(self.auto_select)
         self.token = QLineEdit()
         self.token.setEchoMode(QLineEdit.Password)
@@ -244,12 +244,10 @@ class Window(QMainWindow):
                               ('Border thickness', self.border_width),
                               ('Retained caption paragraphs', self.history)]:
             self.form.addRow(label, widget)
-        hint = QLabel('Recognized text goes to the endpoint, which may pass it on to other services (for example a cloud model); '
-                      'Maprisma Video Translator cannot check this. A server on another computer must use HTTPS.\n'
-                      'Authentication accepts API keys or existing bearer tokens; browser OAuth login is not included.\n'
-                      'Each caption expires after the selected display duration.')
-        hint.setWordWrap(True)
-        self.form.addRow(hint)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.form.addRow(self.hint)
+        self.update_hint()
         self.status = QLabel('Ready · select Audio output or Microphone explicitly')
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -257,6 +255,7 @@ class Window(QMainWindow):
         self.provider.currentTextChanged.connect(self.provider_changed)
         self.audio_input.currentTextChanged.connect(lambda _: self.send('outputs'))
         self.endpoint.editingFinished.connect(self.load_token)
+        self.endpoint.textChanged.connect(lambda _: self.update_hint())
         self.font_size.valueChanged.connect(self.apply_appearance)
         self.transparency.valueChanged.connect(self.apply_appearance)
         self.border_width.valueChanged.connect(self.apply_appearance)
@@ -375,11 +374,21 @@ class Window(QMainWindow):
         self.token.setText(value)
         self.remember.setChecked(bool(value))
 
+    def update_hint(self):
+        destination = destination_hint(self.endpoint.text().strip(), self.provider.currentText())
+        lines = [
+            destination,
+            'Authentication accepts API keys or existing bearer tokens; browser OAuth login is not included.',
+            'Each caption expires after the selected display duration.',
+        ]
+        self.hint.setText('\n'.join(line for line in lines if line))
+
     def provider_changed(self, name):
         self.endpoint.setText({'llama.cpp': 'http://127.0.0.1:8080', 'Ollama': 'http://127.0.0.1:11434',
                                'Online': 'https://api.openai.com/v1'}[name])
         self.model.clear()
         self.load_token()
+        self.update_hint()
 
     def current_settings(self):
         return dict(provider=self.provider.currentText(), endpoint=self.endpoint.text().strip(),
@@ -455,7 +464,7 @@ class Window(QMainWindow):
 
     def auto_select(self):
         self.save()
-        self.set_status('Discovering local models and choosing a suggestion for the target language…')
+        self.set_status('Discovering models and choosing a suggestion for the target language…')
         self.stop.setEnabled(True)
         self.send('suggest')
 
@@ -634,6 +643,7 @@ class Window(QMainWindow):
                 self.provider.setCurrentText(event['provider'])
                 self.endpoint.setText(event['endpoint'])
                 self.load_token()
+                self.update_hint()
                 self.model.clear()
                 self.model.addItems(self.models)
                 self.model.setCurrentText(event['model'] if event['model'] in self.models else '')
@@ -720,7 +730,7 @@ class Window(QMainWindow):
     def snapshot(self):
         settings = self.current_settings()
         return dict(settings=settings, models=self.models, checks=self.checks,
-                    destination=endpoint_destination(settings['endpoint']),
+                    destination=endpoint_destination(settings['endpoint'], settings.get('provider', '')),
                     outputs=[dict(name=self.output.itemData(i), label=self.output.itemText(i)) for i in range(self.output.count())],
                     running=self.running, starting=self.starting, downloading=self.downloading, stopping=self.stopping, overlay=self.overlay_visible(),
                     key_ready=bool(self.token.text()), remember_token=self.remember.isChecked(),
@@ -772,6 +782,7 @@ class Window(QMainWindow):
             self.remember.setChecked(bool(request['remember_token']))
         self.captions.document().setMaximumBlockCount(self.history.value())
         self.save()
+        self.update_hint()
         self.apply_appearance()
         self.expire_captions()
 

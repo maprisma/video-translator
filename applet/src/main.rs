@@ -151,6 +151,7 @@ enum Message {
     Fix(usize),
     Expand(Section),
     TogglePopup,
+    RightClick,
     CloseRequested(window::Id),
     Rectangle(RectangleUpdate<u32>),
     Font(f32),
@@ -187,6 +188,26 @@ fn escape(id: window::Id, popup: Option<window::Id>, note: bool, expanded: bool,
         Escape::Back
     } else {
         Escape::ClosePopup
+    }
+}
+
+/// What right-clicking the panel icon does: stops captions when running/shown, starts them only
+/// when the popup is already open with a loaded, ready destination, and otherwise opens the popup
+/// so the destination address and forwarding warning are shown before anything is sent.
+#[derive(Debug, PartialEq)]
+enum RightClick {
+    Stop,
+    Start,
+    OpenPopup,
+}
+
+fn right_click(running: bool, overlay: bool, popup_open: bool, state: &Value) -> RightClick {
+    if running || overlay {
+        RightClick::Stop
+    } else if popup_open && destination_ready(state) && is_ready(state) {
+        RightClick::Start
+    } else {
+        RightClick::OpenPopup
     }
 }
 
@@ -270,7 +291,12 @@ impl Translator {
         .spacing(8);
 
         let mut top = column![header, controls].spacing(12);
-        if let Some((problem, fixes)) = loaded.then(|| next_step(state)).flatten() {
+        let step = loaded.then(|| next_step(state)).flatten();
+        let destination = destination_note(state);
+        if !destination.is_empty() && step.as_ref().is_none_or(|(problem, _)| problem != &destination) {
+            top = top.push(text::caption(destination).class(theme::Text::Custom(dim_text)));
+        }
+        if let Some((problem, fixes)) = step {
             let mut block = column![text::caption(problem).class(theme::Text::Custom(dim_text))].spacing(8);
             for (index, fix) in fixes.iter().enumerate() {
                 let face = if index == 0 { button::suggested(fix.label.clone()) } else { button::standard(fix.label.clone()) };
@@ -664,6 +690,24 @@ impl cosmic::Application for Translator {
                     return self.release();
                 }
             }
+            Message::RightClick => {
+                return match right_click(
+                    self.running,
+                    flag(&self.state, "overlay"),
+                    self.popup.is_some(),
+                    &self.state,
+                ) {
+                    RightClick::Stop => self.send(json!({"action": "stop"})),
+                    RightClick::Start => self.send(json!({"action": "start"})),
+                    RightClick::OpenPopup => {
+                        if self.popup.is_some() {
+                            Task::none()
+                        } else {
+                            self.update(Message::TogglePopup)
+                        }
+                    }
+                };
+            }
             Message::TogglePopup => {
                 if self.popup.is_some() {
                     return self.close_popup();
@@ -703,8 +747,8 @@ impl cosmic::Application for Translator {
             .padding(if horizontal { [0, padding] } else { [padding, 0] })
             .on_press_down(Message::TogglePopup)
             .class(theme::Button::AppletIcon);
-        // Right click starts or stops captions.
-        let button = mouse_area(button).on_right_press(Message::Send(json!({"action": "toggle"})));
+        // Right click stops captions when running, or opens the menu so the destination is shown first.
+        let button = mouse_area(button).on_right_press(Message::RightClick);
         let content: Element<Message> = match self.tracker.as_ref() {
             Some(tracker) => tracker.container(0, button).ignore_bounds(true).into(),
             None => button.into(),
@@ -785,5 +829,32 @@ mod tests {
         assert_eq!(escape(popup, Some(popup), false, false, false), Escape::ClosePopup);
         assert_eq!(escape(other, Some(popup), false, true, true), Escape::Nothing);
         assert_eq!(escape(popup, None, false, false, false), Escape::Nothing);
+    }
+
+    #[test]
+    fn right_click_never_starts_blind_without_showing_destination() {
+        let ready = json!({
+            "settings": {"provider": "llama.cpp"},
+            "steps": [{"id": "runtime", "ok": true}],
+            "destination": {
+                "provider": "llama.cpp",
+                "host": "127.0.0.1",
+                "address": "127.0.0.1:8080",
+                "loopback": true,
+                "encrypted": false,
+                "problem": ""
+            }
+        });
+        // Stopping always works immediately, even with the popup closed and unloaded state.
+        assert_eq!(right_click(true, false, false, &Value::Null), RightClick::Stop);
+        assert_eq!(right_click(false, true, false, &Value::Null), RightClick::Stop);
+        // With popup closed or state/destination missing, right-click opens the popup first.
+        assert_eq!(right_click(false, false, false, &Value::Null), RightClick::OpenPopup);
+        assert_eq!(right_click(false, false, false, &ready), RightClick::OpenPopup);
+        assert_eq!(right_click(false, false, true, &Value::Null), RightClick::OpenPopup);
+        let no_dest = json!({"settings": {}, "steps": [{"id": "runtime", "ok": true}]});
+        assert_eq!(right_click(false, false, true, &no_dest), RightClick::OpenPopup);
+        // Once the popup is open showing a ready destination, right-click can start.
+        assert_eq!(right_click(false, false, true, &ready), RightClick::Start);
     }
 }

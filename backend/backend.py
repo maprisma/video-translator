@@ -148,7 +148,7 @@ class Backend:
             raise ValueError(detail) from None
         if settings['model'] not in models:
             self.check('model', 'Translation model', 'error', settings['model'] + ' · not available from this provider')
-            raise ValueError('The selected translation model is unavailable. Refresh models or use Auto-select local.')
+            raise ValueError('The selected translation model is unavailable. Refresh models or use Choose automatically.')
         self.check('model', 'Translation model', 'ok', settings['model'])
 
     def download_speech(self, settings):

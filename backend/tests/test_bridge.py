@@ -117,6 +117,17 @@ class CommandTests(unittest.TestCase):
             with patch.object(bridge, 'send', return_value=dict(error='Maprisma Video Translator: failed')):
                 self.assertEqual(bridge.cli(['start']), 1)
 
+    def test_offline_state_destination_names_provider_and_address(self):
+        self.offline.stop()
+        try:
+            with patch('core.audio_devices', return_value=[]):
+                state = bridge.offline_state()
+        finally:
+            self.offline.start()
+        self.assertEqual(state['destination']['provider'], core.DEFAULTS['provider'])
+        self.assertEqual(state['destination']['address'], '127.0.0.1:8080')
+        self.assertNotIn('local', bridge.COMMANDS['suggest'].lower())
+
 
 if __name__ == '__main__':
     unittest.main()

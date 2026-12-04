@@ -163,20 +163,26 @@ List<Map> failedChecks(Json state) =>
 
 /// Backend check details can be a bare model name or language value.
 /// Where recognised text goes, from the backend's `destination` (core.endpoint_destination):
-/// its address (host:port), over HTTPS for any other computer, and always that the server may
-/// pass it on (no server is promised to keep it on this computer); `problem` says why nothing
-/// is sent. Empty when the state has no destination.
-String destinationNote(Object? destination) {
+/// its provider and address (host:port), over HTTPS for any other computer, and always that the
+/// server may pass it on (no server is promised to keep it on this computer); `problem` says why
+/// nothing is sent. Empty when the state has no destination.
+String destinationNote(Object? destination, {String? provider}) {
   if (destination is! Map) return '';
   final host = '${destination['host'] ?? ''}';
   final address = '${destination['address'] ?? ''}'.isEmpty ? host : '${destination['address']}';
   final problem = '${destination['problem'] ?? ''}';
   if (problem.isNotEmpty) return tr(problem);
+  if (address.isEmpty) return '';
+  final helper = '${destination['provider'] ?? ''}'.isNotEmpty ? '${destination['provider']}' : (provider ?? '');
   final String where;
   if (destination['loopback'] == true) {
-    where = trf('Recognised text goes to {0}.', [address]);
+    where = helper.isNotEmpty
+        ? trf('Recognised text goes to {0} at {1}.', [helper, address])
+        : trf('Recognised text goes to {0}.', [address]);
   } else if (destination['encrypted'] == true) {
-    where = trf('Recognised text is sent to {0} (encrypted, HTTPS).', [address]);
+    where = helper.isNotEmpty
+        ? trf('Recognised text is sent to {0} at {1} (encrypted, HTTPS).', [helper, address])
+        : trf('Recognised text is sent to {0} (encrypted, HTTPS).', [address]);
   } else {
     return '';
   }

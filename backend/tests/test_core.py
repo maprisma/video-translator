@@ -165,12 +165,17 @@ class SuggestionAndThemeTests(unittest.TestCase):
         self.assertEqual(suggest_model(models, 'Chinese')[0], 'qwen3-7b-instruct')
 
     def test_no_suitable_model_is_reported(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as caught:
             suggest_model(['tts-1b', 'embed-8b'], 'German')
+        self.assertNotIn('local', str(caught.exception).lower())
 
     def test_local_installation_is_detected_when_switching_from_online(self):
         with patch('core.shutil.which', side_effect=lambda name: '/bin/ollama' if name == 'ollama' else None):
             self.assertEqual(local_provider_choice('Online'), 'Ollama')
+        with patch('core.shutil.which', return_value=None):
+            with self.assertRaises(ValueError) as caught:
+                local_provider_choice('Online')
+            self.assertNotIn('local', str(caught.exception).lower())
 
     def test_theme_is_dark_with_the_gnome_accent(self):
         self.assertEqual(read_theme('purple')['border_color'], '#9141ac')
@@ -433,16 +438,21 @@ class EndpointDestinationTests(unittest.TestCase):
                 self.assertFalse(endpoint_destination(url)['loopback'])
 
     def test_remote_destination_needs_https(self):
-        from core import endpoint_destination
-        plain = endpoint_destination('http://gpu-box.lan:11434')
-        self.assertEqual((plain['host'], plain['loopback'], plain['encrypted']), ('gpu-box.lan', False, False))
+        from core import destination_hint, endpoint_destination
+        plain = endpoint_destination('http://gpu-box.lan:11434', 'Ollama')
+        self.assertEqual((plain['provider'], plain['host'], plain['loopback'], plain['encrypted']), ('Ollama', 'gpu-box.lan', False, False))
         self.assertIn('unencrypted HTTP', plain['problem'])
         self.assertIn('gpu-box.lan', plain['problem'])
-        tls = endpoint_destination('https://gpu-box.lan:11434/')
-        self.assertEqual(tls, dict(host='gpu-box.lan', address='gpu-box.lan:11434', loopback=False, encrypted=True, problem=''))
+        tls = endpoint_destination('https://gpu-box.lan:11434/', 'Ollama')
+        self.assertEqual(tls, dict(provider='Ollama', host='gpu-box.lan', address='gpu-box.lan:11434', loopback=False, encrypted=True, problem=''))
         self.assertEqual(endpoint_destination('https://api.example.com/v1')['address'], 'api.example.com:443')
         self.assertEqual(endpoint_destination('http://127.0.0.1:11434')['address'], '127.0.0.1:11434')
         self.assertEqual(endpoint_destination('http://[::1]:8080/v1')['address'], '[::1]:8080')
+        self.assertIn('Recognised text goes to Ollama at 127.0.0.1:11434.', destination_hint('http://127.0.0.1:11434', 'Ollama'))
+        self.assertIn('may pass it on to other services', destination_hint('http://127.0.0.1:11434', 'Ollama'))
+        self.assertIn('Recognised text is sent to Online at api.example.com:443 (encrypted, HTTPS).',
+                      destination_hint('https://api.example.com/v1', 'Online'))
+        self.assertIn('unencrypted HTTP', destination_hint('http://gpu-box.lan:11434', 'Ollama'))
         for bad in ('ftp://gpu-box.lan', 'https://user:pw@gpu-box.lan', 'https://:pw@gpu-box.lan', 'gpu-box.lan:8080',
                     'http://127.0.0.1:99999', '', None):
             with self.subTest(url=bad):

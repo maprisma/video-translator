@@ -108,14 +108,14 @@ def local_provider_choice(preferred):
         return 'llama.cpp'
     if shutil.which('ollama'):
         return 'Ollama'
-    raise ValueError('No local llama.cpp or Ollama installation detected. Install a local provider first.')
+    raise ValueError('No llama.cpp or Ollama installation detected. Install llama.cpp or Ollama first.')
 
 
 def suggest_model(models, target):
     """Transparent name-based heuristic, not a performance/quality benchmark."""
     choices = [m for m in models if not re.search(r'tts|tokenizer|mmproj|embedding|embed|rerank|coder|codegemma', m, re.I)]
     if not choices:
-        raise ValueError('No suitable local text model found. Download an instruction/translation model first.')
+        raise ValueError('No suitable text model found. Download an instruction/translation model first.')
     target = target.lower().strip()
     def score(name):
         lower = name.lower()
@@ -349,19 +349,21 @@ def is_loopback_host(host):
         return False
 
 
-def endpoint_destination(url):
+def endpoint_destination(url, provider=''):
     """Where recognised text sent to this endpoint goes, for the provider and the panel:
-    host, address (host:port, shown before anything is sent), loopback (a server on this
+    provider (configured helper name, e.g. llama.cpp, Ollama, Online), host, address
+    (host:port, shown before anything is sent), loopback (a server on this
     computer: allowed over plain HTTP and checked to be the user's own listener; no promise
     that the text stays here, the server may pass it on), encrypted (https) and problem, the
     reason nothing may be sent there ('' when it may). A remote endpoint must use HTTPS."""
+    provider = str(provider or '').strip()
     try:
         parsed = urlparse(str(url or '').strip().rstrip('/'))
         host, scheme = parsed.hostname or '', parsed.scheme.lower()
         if parsed.port == 0:   # a malformed port raises here; port 0 is no server
             raise ValueError('port 0')
     except ValueError:
-        return dict(host='', address='', loopback=False, encrypted=False, problem='The server address is not a valid URL.')
+        return dict(provider=provider, host='', address='', loopback=False, encrypted=False, problem='The server address is not a valid URL.')
     loopback, encrypted = is_loopback_host(host), scheme == 'https'
     port = parsed.port if parsed.port is not None else (443 if encrypted else 80)
     address = f"{'[' + host + ']' if ':' in host else host}:{port}" if host else ''
@@ -372,7 +374,27 @@ def endpoint_destination(url):
                    'remote server, or a loopback address (127.0.0.1, ::1, localhost) for one on this computer.')
     else:
         problem = ''
-    return dict(host=host, address=address, loopback=loopback, encrypted=encrypted, problem=problem)
+    return dict(provider=provider, host=host, address=address, loopback=loopback, encrypted=encrypted, problem=problem)
+
+
+def destination_hint(url, provider=''):
+    """Human-readable destination line and forwarding warning for the given endpoint and provider."""
+    destination = endpoint_destination(url, provider)
+    if destination['problem']:
+        return destination['problem']
+    address = destination['address'] or destination['host']
+    if not address:
+        return ''
+    helper = destination['provider']
+    if destination['loopback']:
+        where = f'Recognised text goes to {helper} at {address}.' if helper else f'Recognised text goes to {address}.'
+    elif destination['encrypted']:
+        where = (f'Recognised text is sent to {helper} at {address} (encrypted, HTTPS).' if helper
+                 else f'Recognised text is sent to {address} (encrypted, HTTPS).')
+    else:
+        return ''
+    return (where + ' The server there may pass it on to other services (for example a cloud model); '
+            'Maprisma Video Translator cannot check this.')
 
 
 def loopback_listeners(port, proc='/proc/net'):
@@ -408,7 +430,7 @@ def require_own_listener(port):
     model checks, and receive the recognised speech sent for translation."""
     owners = loopback_listeners(port)
     if not owners:
-        raise ConnectionError('No local provider is listening.')
+        raise ConnectionError('No translation provider is listening.')
     if any(uid != os.getuid() for uid in owners):
         raise PermissionError(f'Port {port} belongs to another user account; refusing to send text to it.')
 
@@ -527,7 +549,7 @@ class Provider:
                 raise
             except Exception:
                 time.sleep(0.5)
-        raise RuntimeError('Local provider failed to become ready.')
+        raise RuntimeError('Translation provider failed to become ready.')
 
     def models(self):
         self.ensure_service()

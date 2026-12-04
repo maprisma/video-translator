@@ -377,6 +377,83 @@ pub fn check_detail(check: &Value, state: &Value) -> String {
     }
 }
 
+/// True when `state` has loaded settings and every reported setup step passed.
+pub fn is_ready(state: &Value) -> bool {
+    if state.get("settings").is_none() {
+        return false;
+    }
+    let Some(steps) = state.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    !steps.is_empty() && steps.iter().all(|step| flag(step, "ok"))
+}
+
+/// True when `state["destination"]` carries a usable destination (no problem, non-empty
+/// address/host, loopback or encrypted HTTPS) so its destination note can be shown before sending.
+pub fn destination_ready(state: &Value) -> bool {
+    let Some(destination) = state.get("destination").filter(|d| d.is_object()) else {
+        return false;
+    };
+    if !string(destination, "problem").is_empty() {
+        return false;
+    }
+    let address = Some(string(destination, "address"))
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| string(destination, "host"));
+    !address.is_empty() && (flag(destination, "loopback") || flag(destination, "encrypted"))
+}
+
+/// Where recognised text goes, from `state["destination"]` (`core.endpoint_destination`):
+/// names the configured provider and `host:port` (over HTTPS for any remote server), plus the
+/// always-visible forwarding warning; returns the translated problem when nothing may be sent
+/// there, or empty when the state has no destination.
+pub fn destination_note(state: &Value) -> String {
+    let Some(destination) = state.get("destination").filter(|d| d.is_object()) else {
+        return String::new();
+    };
+    let problem = string(destination, "problem");
+    if !problem.is_empty() {
+        return tr(problem);
+    }
+    let host = string(destination, "host");
+    let address = Some(string(destination, "address"))
+        .filter(|a| !a.is_empty())
+        .unwrap_or(host);
+    if address.is_empty() {
+        return String::new();
+    }
+    let provider = Some(string(destination, "provider"))
+        .filter(|p| !p.is_empty())
+        .or_else(|| {
+            setting(state, "provider")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+        })
+        .unwrap_or("");
+    let where_text = if flag(destination, "loopback") {
+        if provider.is_empty() {
+            trf("Recognised text goes to {0}.", &[address])
+        } else {
+            trf("Recognised text goes to {0} at {1}.", &[provider, address])
+        }
+    } else if flag(destination, "encrypted") {
+        if provider.is_empty() {
+            trf("Recognised text is sent to {0} (encrypted, HTTPS).", &[address])
+        } else {
+            trf(
+                "Recognised text is sent to {0} at {1} (encrypted, HTTPS).",
+                &[provider, address],
+            )
+        }
+    } else {
+        return String::new();
+    };
+    format!(
+        "{where_text} {}",
+        tr("The server there may pass it on to other services (for example a cloud model); Maprisma Video Translator cannot check this.")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +546,60 @@ mod tests {
         if let (Some(path), Ok(dir)) = (socket_path(), runtime_dir()) {
             assert_eq!(path, dir.join(format!("video-trans-{}.sock", uid())));
         }
+    }
+
+    #[test]
+    fn destination_note_names_provider_address_and_forwarding_warning() {
+        let loopback = json!({
+            "settings": {"provider": "Ollama"},
+            "destination": {
+                "provider": "Ollama",
+                "host": "127.0.0.1",
+                "address": "127.0.0.1:11434",
+                "loopback": true,
+                "encrypted": false,
+                "problem": ""
+            }
+        });
+        assert!(destination_ready(&loopback));
+        let note = destination_note(&loopback);
+        assert!(note.contains("Ollama") && note.contains("127.0.0.1:11434"), "{note}");
+        assert!(note.contains("Maprisma Video Translator"), "{note}");
+
+        // Falls back to settings.provider when destination omits provider.
+        let encrypted = json!({
+            "settings": {"provider": "Online"},
+            "destination": {
+                "host": "api.openai.com",
+                "address": "api.openai.com:443",
+                "loopback": false,
+                "encrypted": true,
+                "problem": ""
+            }
+        });
+        assert!(destination_ready(&encrypted));
+        let note = destination_note(&encrypted);
+        assert!(note.contains("Online") && note.contains("api.openai.com:443") && note.contains("HTTPS"), "{note}");
+
+        // Problem is returned directly and destination_ready is false.
+        let refused = json!({
+            "destination": {
+                "provider": "Ollama",
+                "host": "192.168.1.5",
+                "address": "192.168.1.5:11434",
+                "loopback": false,
+                "encrypted": false,
+                "problem": "The server address is not a valid URL."
+            }
+        });
+        assert!(!destination_ready(&refused));
+        assert!(!destination_note(&refused).is_empty());
+
+        // Missing or empty destination produces empty note and is not ready.
+        assert!(!destination_ready(&Value::Null));
+        assert_eq!(destination_note(&Value::Null), "");
+        let empty_addr = json!({"destination": {"provider": "llama.cpp", "host": "", "address": "", "loopback": true, "encrypted": false, "problem": ""}});
+        assert!(!destination_ready(&empty_addr));
+        assert_eq!(destination_note(&empty_addr), "");
     }
 }

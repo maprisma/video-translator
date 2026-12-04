@@ -53,7 +53,17 @@ void main() {
     check(
       trf('Recognised text goes to {0}.', ['[::1]:8080']) ==
           'Erkannter Text geht an [::1]:8080.',
-      'destination note',
+      'destination note fallback',
+    );
+    check(
+      trf('Recognised text goes to {0} at {1}.', ['Ollama', '127.0.0.1:11434']) ==
+          'Erkannter Text geht an Ollama unter 127.0.0.1:11434.',
+      'destination note with provider',
+    );
+    check(
+      trf('Recognised text is sent to {0} at {1} (encrypted, HTTPS).', ['Online', 'api.openai.com:443']) ==
+          'Erkannter Text wird an Online unter api.openai.com:443 gesendet (verschlüsselt, HTTPS).',
+      'encrypted destination note with provider',
     );
     check(
       tr('Use My Device') == 'My Device verwenden',

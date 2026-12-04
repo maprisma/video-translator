@@ -45,7 +45,7 @@ def offline_state():
     key = settings['provider'] + ' ' + settings['endpoint'].strip().rstrip('/')
     return dict(settings=settings, models=[], outputs=outputs, checks=[], running=False, starting=False, downloading=False, stopping=False,
                 overlay=False, status=status, key_ready=bool(tokens.get(key)), remember_token=bool(tokens.get(key)),
-                destination=endpoint_destination(settings['endpoint']),
+                destination=endpoint_destination(settings['endpoint'], settings.get('provider', '')),
                 text_colors=text_color_options(settings.get('text_color', 'auto')))
 
 
@@ -119,7 +119,7 @@ COMMANDS = {
     'download': 'Download the selected Whisper model',
     'cancel-download': 'Cancel the Whisper download',
     'models': 'Start the provider and refresh its models',
-    'suggest': 'Auto-select a local model for the target language',
+    'suggest': 'Choose a translation model automatically for the target language',
     'settings': 'Open the Maprisma Video Translator settings window',
     'setup': 'Install missing packages, the private runtime and the shortcut entries',
     'status': 'Print the current state as JSON',
