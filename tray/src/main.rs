@@ -451,7 +451,8 @@ mod tests {
         // Before state/destination is loaded, middle click opens the window instead of starting blind.
         tray.secondary_activate(0, 0).await;
         assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: false });
-        // Once state and destination are loaded and ready, middle click toggles captions.
+        // Even after background polling loads a ready state, middle click opens the window so the
+        // destination note is shown before starting.
         state.lock().await.value = json!({
             "settings": {"provider": "Ollama"},
             "steps": [{"id": "runtime", "ok": true}],
@@ -465,9 +466,7 @@ mod tests {
             }
         });
         tray.secondary_activate(0, 0).await;
-        let middle = rx.try_recv().unwrap();
-        assert_eq!(middle.requests, vec![json!({"action":"toggle"})]);
-        assert!(!middle.window);
+        assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: false });
         // While running, middle click stops captions.
         state.lock().await.value["running"] = json!(true);
         tray.secondary_activate(0, 0).await;

@@ -192,8 +192,9 @@ fn escape(id: window::Id, popup: Option<window::Id>, note: bool, expanded: bool,
 }
 
 /// What right-clicking the panel icon does: stops captions when running/shown, starts them only
-/// when the popup is already open with a loaded, ready destination, and otherwise opens the popup
-/// so the destination address and forwarding warning are shown before anything is sent.
+/// when the popup's main page (showing the destination note) is open, idle, and ready (matching
+/// the Start button's guards), and otherwise opens/returns to the popup's main page so the
+/// destination address and forwarding warning are shown before anything is sent.
 #[derive(Debug, PartialEq)]
 enum RightClick {
     Stop,
@@ -201,10 +202,17 @@ enum RightClick {
     OpenPopup,
 }
 
-fn right_click(running: bool, overlay: bool, popup_open: bool, state: &Value) -> RightClick {
+fn right_click(running: bool, overlay: bool, main_page_visible: bool, idle: bool, state: &Value) -> RightClick {
     if running || overlay {
         RightClick::Stop
-    } else if popup_open && destination_ready(state) && is_ready(state) {
+    } else if main_page_visible
+        && idle
+        && destination_ready(state)
+        && is_ready(state)
+        && !flag(state, "stopping")
+        && !flag(state, "downloading")
+        && !flag(state.get("setup").unwrap_or(&Value::Null), "busy")
+    {
         RightClick::Start
     } else {
         RightClick::OpenPopup
@@ -694,13 +702,18 @@ impl cosmic::Application for Translator {
                 return match right_click(
                     self.running,
                     flag(&self.state, "overlay"),
-                    self.popup.is_some(),
+                    self.popup.is_some() && !self.settings_open,
+                    self.busy == 0,
                     &self.state,
                 ) {
                     RightClick::Stop => self.send(json!({"action": "stop"})),
                     RightClick::Start => self.send(json!({"action": "start"})),
                     RightClick::OpenPopup => {
                         if self.popup.is_some() {
+                            if self.settings_open {
+                                self.settings_open = false;
+                                self.expanded = None;
+                            }
                             Task::none()
                         } else {
                             self.update(Message::TogglePopup)
@@ -846,15 +859,27 @@ mod tests {
             }
         });
         // Stopping always works immediately, even with the popup closed and unloaded state.
-        assert_eq!(right_click(true, false, false, &Value::Null), RightClick::Stop);
-        assert_eq!(right_click(false, true, false, &Value::Null), RightClick::Stop);
-        // With popup closed or state/destination missing, right-click opens the popup first.
-        assert_eq!(right_click(false, false, false, &Value::Null), RightClick::OpenPopup);
-        assert_eq!(right_click(false, false, false, &ready), RightClick::OpenPopup);
-        assert_eq!(right_click(false, false, true, &Value::Null), RightClick::OpenPopup);
+        assert_eq!(right_click(true, false, false, true, &Value::Null), RightClick::Stop);
+        assert_eq!(right_click(false, true, false, true, &Value::Null), RightClick::Stop);
+        // With popup closed, on the settings page (main_page_visible = false), or state/destination missing,
+        // right-click opens/returns to the popup main page first.
+        assert_eq!(right_click(false, false, false, true, &Value::Null), RightClick::OpenPopup);
+        assert_eq!(right_click(false, false, false, true, &ready), RightClick::OpenPopup);
+        assert_eq!(right_click(false, false, true, true, &Value::Null), RightClick::OpenPopup);
         let no_dest = json!({"settings": {}, "steps": [{"id": "runtime", "ok": true}]});
-        assert_eq!(right_click(false, false, true, &no_dest), RightClick::OpenPopup);
-        // Once the popup is open showing a ready destination, right-click can start.
-        assert_eq!(right_click(false, false, true, &ready), RightClick::Start);
+        assert_eq!(right_click(false, false, true, true, &no_dest), RightClick::OpenPopup);
+        // Mirrors the Start button's guards: never starts while busy, stopping, downloading, or setting up.
+        assert_eq!(right_click(false, false, true, false, &ready), RightClick::OpenPopup);
+        let mut stopping = ready.clone();
+        stopping["stopping"] = json!(true);
+        assert_eq!(right_click(false, false, true, true, &stopping), RightClick::OpenPopup);
+        let mut downloading = ready.clone();
+        downloading["downloading"] = json!(true);
+        assert_eq!(right_click(false, false, true, true, &downloading), RightClick::OpenPopup);
+        let mut setting_up = ready.clone();
+        setting_up["setup"] = json!({"busy": true});
+        assert_eq!(right_click(false, false, true, true, &setting_up), RightClick::OpenPopup);
+        // Once the popup's main page is open, idle, and showing a ready destination, right-click can start.
+        assert_eq!(right_click(false, false, true, true, &ready), RightClick::Start);
     }
 }

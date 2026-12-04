@@ -80,19 +80,13 @@ pub fn tooltip(state: &Value) -> String {
     }
     text
 }
-/// Middle-click on the tray icon: stops captions when running/shown, starts them when the state
-/// and destination are already loaded and ready (so the tooltip shows the destination), and
-/// otherwise opens the Maprisma Video Translator window so nothing is sent blind.
+/// Middle-click on the tray icon: stops captions when running/shown, and otherwise opens the
+/// Maprisma Video Translator window so the destination address and forwarding warning are shown
+/// next to Start before anything is sent.
 pub fn secondary_action(state: &Value) -> Action {
     if flag(state, "running") || flag(state, "overlay") {
         Action {
             requests: vec![json!({"action": "stop"})],
-            window: false,
-            toggle: false,
-        }
-    } else if is_ready(state) && destination_ready(state) {
-        Action {
-            requests: vec![json!({"action": "toggle"})],
             window: false,
             toggle: false,
         }
@@ -244,8 +238,8 @@ mod tests {
         assert!(tip.contains("Ollama") && tip.contains("127.0.0.1:11434"));
     }
     #[test]
-    fn middle_click_opens_window_unless_stopping_or_ready_with_destination() {
-        // Unloaded or missing destination: open window, never blind-send toggle.
+    fn middle_click_stops_when_running_and_otherwise_opens_window() {
+        // Unloaded, missing destination, or even ready with destination: never blind-start.
         assert_eq!(
             secondary_action(&Value::Null),
             Action { requests: vec![], window: true, toggle: false }
@@ -254,12 +248,6 @@ mod tests {
             secondary_action(&ready()),
             Action { requests: vec![], window: true, toggle: false }
         );
-        // Running: stops immediately even without destination loaded.
-        assert_eq!(
-            secondary_action(&json!({"running": true})),
-            Action { requests: vec![json!({"action": "stop"})], window: false, toggle: false }
-        );
-        // Ready with valid destination: toggles captions.
         let mut state = ready();
         state["destination"] = json!({
             "provider": "llama.cpp",
@@ -271,7 +259,16 @@ mod tests {
         });
         assert_eq!(
             secondary_action(&state),
-            Action { requests: vec![json!({"action": "toggle"})], window: false, toggle: false }
+            Action { requests: vec![], window: true, toggle: false }
+        );
+        // Running or overlay open: stops immediately.
+        assert_eq!(
+            secondary_action(&json!({"running": true})),
+            Action { requests: vec![json!({"action": "stop"})], window: false, toggle: false }
+        );
+        assert_eq!(
+            secondary_action(&json!({"overlay": true})),
+            Action { requests: vec![json!({"action": "stop"})], window: false, toggle: false }
         );
     }
 }
