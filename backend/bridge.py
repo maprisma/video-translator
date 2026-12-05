@@ -85,11 +85,13 @@ def send(payload):
             save_offline(payload.get('settings', {}))
             return offline_state()
         # The controller runs on the private runtime only when its receipt matches the current
-        # lock; the bridge itself runs on the system Python (bridge.sh).
+        # lock; the bridge itself runs on the system Python (bridge.sh). verified() here only
+        # gives the message; the controller is started through a fresh `runtime_check.py exec`
+        # (runtime_check.command), which checks the receipt again as it is on disk at that moment.
         import runtime_check
         if not runtime_check.verified():
             raise RuntimeError(runtime_check.NEEDS_SETUP)
-        subprocess.Popen([str(runtime_check.python()), str(Path(__file__).with_name('gui.py')), '--controller'],
+        subprocess.Popen(runtime_check.command(Path(__file__).with_name('gui.py'), '--controller'),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
         deadline = time.monotonic() + 8

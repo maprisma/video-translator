@@ -12,6 +12,7 @@ import threading
 import time
 
 from core import Provider, LANGUAGES, capture_command, audio_devices, local_provider_choice, suggest_model
+import runtime_check
 import whisper_store
 from whisper_store import MODELS as WHISPER
 
@@ -167,12 +168,16 @@ class Backend:
         # Exactly the pinned commit, into a private folder (not the shared Hugging Face
         # cache); every file is checked against its pinned hash before the model is used.
         # Downloads are cancellable children with a hard deadline.
-        self.download = subprocess.Popen([
-            sys.executable, '-c',
+        # The download child runs on the runtime too. It is started through a fresh
+        # `runtime_check.py exec` (runtime_check.command): the receipt is checked by the verifier
+        # as it is on disk now, never by this long-running worker's copy, which may predate an
+        # app update.
+        self.download = subprocess.Popen(runtime_check.command(
+            '-c',
             'import sys\n'
             'from faster_whisper.utils import download_model\n'
             'download_model(sys.argv[1], output_dir=sys.argv[3], revision=sys.argv[2])\n',
-            repo, revision, str(download)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            repo, revision, str(download)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + DOWNLOAD_DEADLINE
             while self.download.poll() is None:

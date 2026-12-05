@@ -195,15 +195,22 @@ class HostileInputTests(unittest.TestCase):
     def test_foreign_listener_gets_no_probe_and_no_offer(self):
         received = []
         url = self.serve(lambda c: (received.append(c.recv(1024)), c.sendall(b'HTTP/1.0 200 OK\r\n\r\n')))
-        with patch.object(readiness, 'require_own_listener', side_effect=PermissionError('Port belongs to another user account')), \
-                patch.object(readiness, 'user_service', return_value=True), patch.object(readiness.shutil, 'which', return_value='/usr/bin/ollama'), \
-                patch.object(readiness.socket, 'create_connection') as connect:
+        with patch('core.os.getuid', return_value=os.getuid() + 1), \
+                patch.object(readiness, 'user_service', return_value=True), patch.object(readiness.shutil, 'which', return_value='/usr/bin/ollama'):
             self.assertFalse(readiness.answers(url, '/health'))
             self.assertFalse(readiness.local_available('llama.cpp', url))
             self.assertFalse(readiness.local_available('Ollama', url))
             self.assertIn('another user account', readiness.foreign_listener(url))
-        connect.assert_not_called()
-        self.assertEqual(received, [])
+        self.assertEqual(b''.join(received), b'')   # connected and checked, but not one byte sent
+
+    def test_probe_is_checked_on_the_connected_socket(self):
+        # the listener look-up no longer decides: a changed listener is caught on the connection
+        received = []
+        url = self.serve(lambda c: (received.append(c.recv(1024)), c.sendall(b'HTTP/1.0 200 OK\r\n\r\n')))
+        with patch('core.loopback_listeners', return_value=[os.getuid()]), \
+                patch('core.peer_owners', return_value=[os.getuid() + 1]):
+            self.assertFalse(readiness.answers(url, '/health'))
+        self.assertEqual(b''.join(received), b'')
         self.assertEqual(readiness.foreign_listener('https://example.org'), '')
 
     def test_remote_and_https_endpoints_are_never_contacted(self):
@@ -252,12 +259,12 @@ class ShortcutTests(unittest.TestCase):
 
     def test_padded_or_broken_endpoint_never_breaks_the_readiness_check(self):
         import readiness
-        with patch.object(readiness, 'require_own_listener', side_effect=ConnectionError), \
-             patch.object(readiness.socket, 'create_connection') as connect:
+        with patch.object(readiness.socket, 'create_connection', side_effect=ConnectionRefusedError) as connect:
             for url in ('http://127.0.0.1:8080 ', ' http://127.0.0.1:8080', 'http://127.0.0.1:80 80',
                         'http://127.0.0.1:abc', 'http://127.0.0.1:99999', 'http://'):
                 self.assertFalse(readiness.answers(url, '/health'), url)
-        connect.assert_not_called()
+        for call in connect.call_args_list:   # only the valid address (spaces stripped) is ever tried
+            self.assertEqual(call.args[0], ('127.0.0.1', 8080))
 
     def test_popup_state_loads_with_a_padded_endpoint_in_the_file(self):
         import bridge, core, json, readiness

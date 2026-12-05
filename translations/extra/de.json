@@ -294,5 +294,7 @@
   "No llama.cpp or Ollama installation detected. Install llama.cpp or Ollama first.": "Keine Installation von llama.cpp oder Ollama gefunden. Installiere zuerst llama.cpp oder Ollama.",
   "No translation provider is listening.": "Kein Übersetzungsanbieter erreichbar.",
   "No suitable text model found. Download an instruction/translation model first.": "Kein geeignetes Textmodell gefunden. Lade zuerst ein Instruktions-/Übersetzungsmodell herunter.",
-  "The selected translation model is unavailable. Refresh models or use Choose automatically.": "Das gewählte Übersetzungsmodell ist nicht verfügbar. Aktualisiere die Modelle oder nutze Automatisch wählen."
+  "The selected translation model is unavailable. Refresh models or use Choose automatically.": "Das gewählte Übersetzungsmodell ist nicht verfügbar. Aktualisiere die Modelle oder nutze Automatisch wählen.",
+  "Maprisma Video Translator was updated while it was running: press Stop to close it, then start it again (the new version checks its runtime first).": "Maprisma Video Translator wurde während der Ausführung aktualisiert: Drücke Stoppen, um ihn zu schließen, und starte ihn dann erneut (die neue Version prüft zuerst ihre Laufzeitumgebung).",
+  "Could not confirm that the server on this loopback port belongs to your user account; refusing to send text to it.": "Es konnte nicht bestätigt werden, dass der Server an diesem Loopback-Port deinem Benutzerkonto gehört; es wird kein Text gesendet."
 }

@@ -18,6 +18,11 @@ works before the runtime exists:
   install          (setup.sh) build the runtime unless it is verified; exit 4 when another
                    setup holds the lock
   exec SCRIPT ...  run SCRIPT on the verified runtime's Python; exit 3 when it is not verified
+
+Long-running processes (the caption controller, its speech worker) never start a runtime process
+with their own, possibly outdated copy of this module: they start it through command(), a fresh
+`exec` of this file as it is on disk. The controller also refuses a worker start when the
+installed code differs from the code it started with (code_fingerprint()).
 """
 import fcntl
 import hashlib
@@ -196,6 +201,41 @@ def setup_lock(root):
         os.close(fd)
         raise
     return fd
+
+
+def command(*args):
+    """The argv that starts ARGS on the runtime's Python through a FRESH `runtime_check.py exec`
+    on the system Python. Every start of a runtime process (controller, worker, Whisper download
+    child) uses it, so the receipt is always checked by runtime_check.py as it is on disk at that
+    moment (current SETUP_POLICY, current requirements.lock), never by a copy loaded earlier into
+    a long-running process that may predate an app update."""
+    return [SYSTEM_PYTHON, '-I', str(ROOT / 'runtime_check.py'), 'exec', *map(str, args)]
+
+
+def code_fingerprint(root=None):
+    """SHA256 over the installed backend as it is on disk now: every top-level *.py and
+    requirements.lock. A long-running process takes it at start and compares it before it starts
+    a runtime process; a difference means the app was updated under it. None when a file cannot
+    be read (counts as changed, e.g. an AppImage whose mount is gone)."""
+    root = Path(root or ROOT)
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(root.glob('*.py')) + [root / 'requirements.lock']:
+            data = path.read_bytes()
+            digest.update(path.name.encode() + b'\0' + str(len(data)).encode() + b'\0' + data)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+UPDATED_WHILE_RUNNING = ('Maprisma Video Translator was updated while it was running: press Stop to close it, '
+                         'then start it again (the new version checks its runtime first).')
+
+
+def changed_since(started):
+    """True when the installed code differs from STARTED (a code_fingerprint() taken when the
+    process started), or either cannot be read."""
+    return started is None or code_fingerprint() != started
 
 
 def snapshot_lock(folder):

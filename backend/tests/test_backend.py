@@ -128,7 +128,8 @@ class PinnedDownloadTests(unittest.TestCase):
             repo, _, revision, _ = backend.WHISPER['small']
             self.assertEqual(argv[-3:-1], [repo, revision])
             self.assertTrue(argv[-1].startswith(str(Path(folder) / 'whisper' / '.download-')))
-            self.assertIn('output_dir=sys.argv[3], revision=sys.argv[2]', argv[2])
+            self.assertEqual(argv[:5], backend.runtime_check.command('-c'))   # a fresh verifier on disk
+            self.assertIn('output_dir=sys.argv[3], revision=sys.argv[2]', argv[5])
             adopt.assert_called_once()
             self.assertFalse(Path(argv[-1]).exists())                 # temporary folder removed
 

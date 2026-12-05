@@ -401,7 +401,57 @@ class EntryPointTests(Fixture):
             runtime_check.write_receipt(runtime_check.current_digest())
             with patch.object(bridge.time, 'monotonic', side_effect=[0, 100]), self.assertRaises(RuntimeError):
                 bridge.send(dict(action='start'))
-        self.assertEqual(popen.call_args.args[0][0], str(self.runtime / 'bin/python'))
+        self.assertEqual(popen.call_args.args[0], runtime_check.command(ROOT / 'gui.py', '--controller'))
+
+    def test_runtime_processes_start_through_a_fresh_verifier(self):
+        # A long-running controller or worker loaded runtime_check before an app update; the
+        # copy in its memory still accepts the old policy's receipt. command() runs the verifier
+        # as it is on disk now, which refuses that runtime: nothing of it runs.
+        self.build_runtime(receipt=False)
+        with patch.object(runtime_check, 'SETUP_POLICY', runtime_check.SETUP_POLICY - 1):
+            runtime_check.write_receipt(runtime_check.current_digest())
+            self.assertTrue(runtime_check.verified())            # the stale in-memory verifier
+            argv = runtime_check.command('-u', ROOT / 'backend.py')
+        self.assertEqual(argv, ['/usr/bin/python3', '-I', str(ROOT / 'runtime_check.py'), 'exec', '-u', str(ROOT / 'backend.py')])
+        result = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 3)
+        self.assertFalse(self.marker.exists())
+        runtime_check.write_receipt(runtime_check.current_digest())
+        result = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.marker.read_text(), '-u ' + str(ROOT / 'backend.py') + '\n')
+
+    def test_controller_and_worker_start_runtime_processes_only_through_command(self):
+        for name in ('gui.py', 'backend.py', 'bridge.py'):
+            source = (ROOT / name).read_text()
+            self.assertIn('runtime_check.command(', source, name)
+            self.assertNotIn('sys.executable', source, name)
+            self.assertNotIn('str(runtime_check.python())', source, name)
+        # the controller refuses a worker start once the installed code changed under it
+        gui = (ROOT / 'gui.py').read_text()
+        self.assertIn('STARTED_CODE = runtime_check.code_fingerprint()', gui)
+        self.assertLess(gui.index('runtime_check.changed_since(STARTED_CODE)'), gui.index("self.process.start('systemd-run'"))
+
+    def test_code_fingerprint_notices_an_update(self):
+        code = self.home / 'backend'
+        code.mkdir()
+        for name in ('gui.py', 'runtime_check.py', 'requirements.lock'):
+            (code / name).write_text(name)
+        with patch.object(runtime_check, 'ROOT', code):
+            started = runtime_check.code_fingerprint()
+            self.assertIsNotNone(started)
+            self.assertFalse(runtime_check.changed_since(started))
+            self.assertTrue(runtime_check.changed_since(None))
+            (code / 'runtime_check.py').write_text('SETUP_POLICY = 3')
+            self.assertTrue(runtime_check.changed_since(started))
+            (code / 'runtime_check.py').write_text('runtime_check.py')
+            self.assertFalse(runtime_check.changed_since(started))
+            (code / 'new.py').write_text('')
+            self.assertTrue(runtime_check.changed_since(started))
+            (code / 'new.py').unlink()
+            (code / 'requirements.lock').unlink()
+            self.assertIsNone(runtime_check.code_fingerprint())
+            self.assertTrue(runtime_check.changed_since(started))
 
     def fake_tools(self):
         """uv, ffmpeg, pactl and quickshell stubs; `uv venv` makes a fake runtime, `uv pip sync` succeeds."""

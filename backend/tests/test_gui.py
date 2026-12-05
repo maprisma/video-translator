@@ -388,8 +388,7 @@ class WorkerLifecycleTests(WindowFixture):
         self.assertEqual(args[:4], ['--user', '--scope', '--quiet', '--collect'])
         self.assertEqual(args[4], '--unit=' + self.window.worker_scope)
         self.assertRegex(self.window.worker_scope, r'^video-trans-worker-[0-9a-f]{16}\.scope$')
-        self.assertEqual(args[args.index('--') + 1], str(gui.runtime_check.python()))
-        self.assertIn('backend.py', args[-1])
+        self.assertEqual(args[args.index('--') + 1:], gui.runtime_check.command('-u', Path(gui.__file__).with_name('backend.py')))
 
     def test_worker_never_starts_without_a_verified_runtime(self):
         process = Mock()

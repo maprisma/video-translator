@@ -18,7 +18,7 @@ import tempfile
 import time
 from urllib.parse import urlparse
 
-from core import endpoint_destination, require_own_listener, save_json
+from core import endpoint_destination, require_own_listener, require_own_peer, save_json
 import core
 import runtime_check
 import whisper_store
@@ -153,13 +153,12 @@ def answers(url, path, timeout=0.5):
         return False
     if parsed.scheme != 'http' or not parsed.hostname:
         return False
-    try:   # like every provider request: only a listener of this user gets the probe
-        require_own_listener(port)
-    except (ConnectionError, PermissionError):
-        return False
     deadline = time.monotonic() + timeout
     try:
         with socket.create_connection((parsed.hostname, port), timeout=timeout) as connection:
+            # like every provider request: the probe is written only after the other end of this
+            # connected socket was confirmed to be a socket of this user (require_own_peer)
+            require_own_peer(connection)
             target = (parsed.path.rstrip('/') + path) or '/'
             connection.sendall(f'GET {target} HTTP/1.0\r\nHost: {parsed.hostname}\r\nConnection: close\r\n\r\n'.encode())
             data = b''

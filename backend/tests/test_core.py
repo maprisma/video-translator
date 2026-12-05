@@ -246,6 +246,55 @@ class LoopbackOwnerTests(unittest.TestCase):
                 else:
                     require_own_listener(8080)
 
+    @staticmethod
+    def pair(local, local_port, remote, remote_port, state, uid):
+        return (f'   0: {local}:{local_port:04X} {remote}:{remote_port:04X} {state} 00000000:00000000 '
+                f'00:00000000 00000000  {uid}        0 1 1 0\n')
+
+    @staticmethod
+    def connected(ours, theirs):
+        sock = Mock()
+        sock.getsockname.return_value, sock.getpeername.return_value = ours, theirs
+        return sock
+
+    def test_peer_owner_is_read_for_this_exact_connection(self):
+        from core import peer_owners
+        mine, other = os.getuid(), os.getuid() + 1
+        home, v6home, mapped = '0100007F', '0' * 24 + '01000000', '0' * 16 + 'FFFF0000' + '0100007F'
+        proc = self.proc(
+            tcp=self.pair(home, 8080, home, 40000, '01', other)          # another connection's server end
+                + self.pair(home, 40001, home, 8080, '01', mine)         # our own client socket
+                + self.pair(home, 8080, home, 40001, '06', 0)            # TIME_WAIT leftovers have no owner
+                + self.pair(home, 8080, '00000000', 0, '0A', other),     # whoever listens now
+            tcp6=self.pair(mapped, 8080, mapped, 40002, '01', other)     # a v6 server end of a v4 connection
+                 + self.pair(v6home, 8080, v6home, 40003, '01', mine))
+        self.assertEqual(peer_owners(self.connected(('127.0.0.1', 40001), ('127.0.0.1', 8080)), proc), [])
+        self.assertEqual(peer_owners(self.connected(('127.0.0.1', 40000), ('127.0.0.1', 8080)), proc), [other])
+        self.assertEqual(peer_owners(self.connected(('127.0.0.1', 40002), ('127.0.0.1', 8080)), proc), [other])
+        self.assertEqual(peer_owners(self.connected(('::1', 40003, 0, 0), ('::1', 8080, 0, 0)), proc), [mine])
+        self.assertEqual(peer_owners(self.connected(('192.168.0.2', 40000), ('192.168.0.1', 8080)), proc), [])
+        self.assertEqual(peer_owners(self.connected(('127.0.0.1', 8080), ('127.0.0.1', 8080)), proc), [])
+
+    def test_require_own_peer_fails_closed(self):
+        from core import require_own_peer
+        sock = self.connected(('127.0.0.1', 40000), ('127.0.0.1', 8080))
+        mine, other = os.getuid(), os.getuid() + 1
+        for owners, allowed in (([mine], True), ([], False), ([other], False), ([mine, other], False)):
+            with self.subTest(owners=owners), patch('core.peer_owners', return_value=owners):
+                if allowed:
+                    require_own_peer(sock)
+                else:
+                    self.assertRaises(PermissionError, require_own_peer, sock)
+
+    def test_real_connection_to_an_own_listener_is_confirmed(self):
+        import socket
+        from core import peer_owners
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            with socket.create_connection(listener.getsockname()) as client:
+                self.assertEqual(peer_owners(client), [os.getuid()])
+
 
 class HostileProviderTests(unittest.TestCase):
     """The default endpoint is an unauthenticated loopback port another local account can occupy:
@@ -268,8 +317,8 @@ class HostileProviderTests(unittest.TestCase):
                 with client:
                     client.settimeout(0.2)
                     try:
-                        client.recv(65536)
-                        handler(client, stop)
+                        if client.recv(65536):   # a request arrived (a checked-and-dropped connection sends none)
+                            handler(client, stop)
                     except OSError:
                         pass
         thread = threading.Thread(target=run, daemon=True)
@@ -298,6 +347,43 @@ class HostileProviderTests(unittest.TestCase):
         run.assert_not_called()   # never starts a service behind a foreign listener
         self.assertEqual(received, [])   # nothing, not even the health probe, reached it
         self.assertIsNone(provider.started_service)
+
+    def test_listener_change_after_a_check_gets_no_text(self):
+        # Whoever listened when a port look-up ran no longer matters: only the other end of the
+        # connection the text would travel over counts (here: owned by another account).
+        received = []
+
+        def answer(client, stop):
+            received.append(True)
+            body = b'{"status": "ok"}'
+            client.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+        provider = self.serve(answer)
+        provider.snapshot_known = True
+        with patch('core.loopback_listeners', return_value=[os.getuid()]), \
+             patch('core.peer_owners', return_value=[os.getuid() + 1]), patch('core.subprocess.run') as run:
+            with self.assertRaises(PermissionError):
+                provider.translate('private microphone text', 'English')
+            with self.assertRaises(PermissionError):
+                provider.ensure_service()
+        run.assert_not_called()
+        self.assertEqual(received, [])
+
+    def test_token_goes_only_over_a_checked_connection(self):
+        headers = []
+
+        def answer(client, stop):
+            headers.append(True)
+            body = b'{"status": "ok"}'
+            client.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+        provider = self.serve(answer)
+        provider.client.headers['Authorization'] = 'Bearer secret'
+        checked = []
+        import core
+        real = core.require_own_peer
+        with patch('core.require_own_peer', side_effect=lambda sock: (checked.append(sock.getpeername()), real(sock))):
+            self.assertEqual(provider.request('/health'), {'status': 'ok'})
+        self.assertEqual(len(checked), 1)
+        self.assertEqual(headers, [True])
 
     def test_own_listener_is_accepted(self):
         def answer(client, stop):
@@ -341,7 +427,7 @@ class HostileProviderTests(unittest.TestCase):
             client.sendall(b'HTTP/1.1 200 OK\r\n')
             while not stop.is_set():
                 client.sendall(b'X-Drip: 1\r\n')
-                timelib.sleep(0.05)
+                timelib.sleep(0.1)
         provider = self.serve(drip_headers)
         started = timelib.monotonic()
         with self.assertRaises(TimeoutError):

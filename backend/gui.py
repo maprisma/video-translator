@@ -23,6 +23,10 @@ from core import (CONFIG, LANGUAGES, destination_hint, endpoint_destination, loa
                   save_json, text_color_options, valid_text_color)
 import runtime_check
 
+# The installed code this controller was started with: a controller left running through an
+# app update never starts a worker (runtime_check.changed_since).
+STARTED_CODE = runtime_check.code_fingerprint()
+
 # The worker runs in its own transient systemd scope (cgroup): ffmpeg, a model download and
 # an owned `ollama serve` belong to it whatever they do to their process group, and
 # `systemctl --user stop` of the scope ends and waits for all of them.
@@ -422,8 +426,15 @@ class Window(QMainWindow):
         if action in ('start', 'models', 'suggest'):
             self.last_error = ''
         if self.process.state() == QProcess.NotRunning:
-            # Each worker start checks the runtime's receipt again: setup may have removed or
-            # be rebuilding the runtime since the controller started.
+            # A controller left running through an app update starts no worker: its code (and
+            # its copy of runtime_check) may predate the installed version.
+            if runtime_check.changed_since(STARTED_CODE):
+                self.set_status(runtime_check.UPDATED_WHILE_RUNNING)
+                return False
+            # Each worker start checks the runtime's receipt again (for the message): setup may
+            # have removed or be rebuilding the runtime since the controller started. The worker
+            # itself is started through a fresh `runtime_check.py exec` (runtime_check.command),
+            # so the receipt is checked by the verifier as it is on disk now.
             if not runtime_check.verified():
                 self.set_status(runtime_check.NEEDS_SETUP)
                 return False
@@ -432,7 +443,7 @@ class Window(QMainWindow):
             self.worker_scope = 'video-trans-worker-' + os.urandom(8).hex() + '.scope'
             self.process.start('systemd-run', ['--user', '--scope', '--quiet', '--collect',
                                                '--unit=' + self.worker_scope, '-p', 'TimeoutStopSec=' + SCOPE_STOP_TIMEOUT,
-                                               '--', str(runtime_check.python()), '-u', str(Path(__file__).with_name('backend.py'))])
+                                               '--', *runtime_check.command('-u', Path(__file__).with_name('backend.py'))])
             if not self.process.waitForStarted(3000):
                 self.worker_scope = None
                 self.set_status('Worker failed to start. Press Set up now in the Maprisma Video Translator panel menu.')

@@ -425,14 +425,157 @@ def loopback_listeners(port, proc='/proc/net'):
 
 
 def require_own_listener(port):
-    """Refuse a loopback provider port unless the current user's process is listening on it.
-    Another local account could otherwise occupy a free default port, answer the health and
-    model checks, and receive the recognised speech sent for translation."""
+    """For the readiness message only (nothing is sent): whether the current user's process is
+    listening on this loopback port right now. The guard before anything is sent is
+    require_own_peer() on the connected socket itself, because the listener can change between
+    this look-up and a connection."""
     owners = loopback_listeners(port)
     if not owners:
         raise ConnectionError('No translation provider is listening.')
     if any(uid != os.getuid() for uid in owners):
         raise PermissionError(f'Port {port} belongs to another user account; refusing to send text to it.')
+
+
+def _proc_endpoint(text):
+    """'0100007F:1F90' from /proc/net/tcp{,6} (address in little-endian 32-bit words) as
+    (ip_address, port); an IPv4-mapped IPv6 address counts as its IPv4 address."""
+    address, _, port = text.partition(':')
+    raw = bytes.fromhex(address)
+    if len(raw) not in (4, 16):
+        raise ValueError('bad address')
+    ip = ipaddress.ip_address(b''.join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4)))
+    return (ip.ipv4_mapped or ip if ip.version == 6 else ip), int(port, 16)
+
+
+def _socket_endpoint(address):
+    ip = ipaddress.ip_address(str(address[0]).split('%', 1)[0])
+    return (ip.ipv4_mapped or ip if ip.version == 6 else ip), int(address[1])
+
+
+def peer_owners(sock, proc='/proc/net'):
+    """UIDs of the socket at the other end of this CONNECTED loopback TCP socket: the entry in
+    /proc/net/tcp{,6} whose local address is our peer and whose remote address is our own
+    address and port. While our socket is open that 4-tuple names exactly the server socket
+    the kernel connected us to (an accepted socket keeps its listener's owner), so the answer
+    is bound to this connection, not to whoever listens on the port before or after."""
+    ours, theirs = _socket_endpoint(sock.getsockname()), _socket_endpoint(sock.getpeername())
+    if not theirs[0].is_loopback or ours == theirs:
+        return []
+    owners = []
+    for name in ('tcp', 'tcp6'):
+        try:
+            lines = Path(proc, name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 8 or fields[3] in ('06', '0A'):   # TIME_WAIT (no owner), LISTEN
+                continue
+            try:
+                if _proc_endpoint(fields[1]) == theirs and _proc_endpoint(fields[2]) == ours:
+                    owners.append(int(fields[7]))
+            except ValueError:
+                continue
+    return owners
+
+
+def require_own_peer(sock):
+    """Called on the connected socket before a single byte (recognised speech, a token, even a
+    probe) is written to it: the other end must be a loopback socket of the current user.
+    Fails closed when the owner cannot be found."""
+    owners = peer_owners(sock)
+    if not owners:
+        raise PermissionError('Could not confirm that the server on this loopback port belongs to '
+                              'your user account; refusing to send text to it.')
+    if any(uid != os.getuid() for uid in owners):
+        port = sock.getpeername()[1]
+        raise PermissionError(f'Port {port} belongs to another user account; refusing to send text to it.')
+
+
+def own_peer_transport():
+    """An httpx transport for loopback endpoints: one plain connection per request (HTTPS when the
+    URL says so), opened first, checked with require_own_peer() on that connected socket, and
+    only then used to send the request (headers, token, recognised speech). close() shuts the
+    active connection down, so a watchdog can end a blocked read."""
+    import http.client
+    import ssl
+    import httpx
+
+    def checked(sock, timeouts):
+        try:
+            require_own_peer(sock)
+            sock.settimeout(timeouts.get('read'))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    class Connection(http.client.HTTPConnection):
+        def __init__(self, host, port, timeouts):
+            super().__init__(host, port)
+            self.timeouts = timeouts
+
+        def connect(self):
+            self.sock = checked(socket.create_connection((self.host, self.port), self.timeouts.get('connect')),
+                                self.timeouts)
+
+    class SecureConnection(http.client.HTTPSConnection):
+        def __init__(self, host, port, timeouts):
+            super().__init__(host, port, context=ssl.create_default_context())
+            self.timeouts = timeouts
+
+        def connect(self):
+            sock = checked(socket.create_connection((self.host, self.port), self.timeouts.get('connect')),
+                           self.timeouts)
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+    class Body(httpx.SyncByteStream):
+        def __init__(self, response, connection):
+            self.response, self.connection = response, connection
+
+        def __iter__(self):
+            while chunk := self.response.read1(65536):
+                yield chunk
+            if self.response.length:   # the connection ended before the declared length
+                raise http.client.IncompleteRead(b'', self.response.length)
+
+        def close(self):
+            self.response.close()
+            self.connection.close()
+
+    class Transport(httpx.BaseTransport):
+        def __init__(self):
+            self.active = None
+
+        def handle_request(self, request):
+            url = request.url
+            secure = url.scheme == 'https'
+            timeouts = request.extensions.get('timeout', {})
+            connection = (SecureConnection if secure else Connection)(url.host, url.port or (443 if secure else 80), timeouts)
+            self.active = connection
+            try:
+                connection.connect()   # checked before putrequest writes anything
+                connection.putrequest(request.method, url.raw_path.decode('ascii'), skip_host=True, skip_accept_encoding=True)
+                for key, value in request.headers.raw:
+                    connection.putheader(key.decode('latin-1'), value.decode('latin-1'))
+                connection.endheaders(request.read() or None)
+                response = connection.getresponse()
+            except BaseException:
+                connection.close()
+                raise
+            return httpx.Response(response.status, headers=response.getheaders(), stream=Body(response, connection))
+
+        def close(self):
+            connection = self.active
+            sock = connection.sock if connection else None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    return Transport()
 
 
 class Provider:
@@ -448,7 +591,10 @@ class Provider:
         parsed = urlparse(self.url)
         self.host, self.local = destination['host'], destination['loopback']
         self.port = parsed.port if parsed.port is not None else (443 if parsed.scheme == 'https' else 80)
+        # A loopback server gets anything only over a connection whose other end was checked to
+        # belong to this user (own_peer_transport: connect, check that socket, then send).
         self.client = httpx.Client(timeout=httpx.Timeout(60, connect=5),
+                                   transport=own_peer_transport() if self.local else None,
                                    follow_redirects=False,   # a redirect could lead off loopback or down to HTTP
                                    # Plain replies only: the byte cap counts what is kept, never a compressed stream.
                                    headers={'Accept-Encoding': 'identity'} | ({'Authorization': 'Bearer ' + token} if token else {}),
@@ -478,8 +624,6 @@ class Provider:
         watchdog.start()
         method, extra = ('GET', {}) if body is None else ('POST', dict(json=body))
         try:
-            if self.local:
-                require_own_listener(self.port)
             with self.client.stream(method, self.url + path, **extra) as r:
                 if r.is_redirect or 300 <= r.status_code < 400:
                     raise ValueError('The provider answered with a redirect; Maprisma Video Translator does not follow it, '
@@ -497,6 +641,8 @@ class Provider:
                         raise ValueError('Provider reply too large.')
                     if time.monotonic() > deadline:
                         raise TimeoutError('Provider reply took too long.')
+            if expired.is_set():   # the watchdog ended the connection: what arrived is cut short
+                raise TimeoutError('Provider reply took too long.')
         except Exception:
             if expired.is_set():
                 raise TimeoutError('Provider reply took too long.') from None
