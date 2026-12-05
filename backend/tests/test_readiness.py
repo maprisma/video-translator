@@ -364,7 +364,9 @@ class WhisperPinTests(unittest.TestCase):
     def test_runtime_needs_the_current_receipt(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, XDG_DATA_HOME=folder):
             runtime = Path(folder) / 'video-trans/runtime'; (runtime / 'bin').mkdir(parents=True)
-            python = runtime / 'bin/python'; python.write_text(''); python.chmod(0o755)
+            own = Path(folder) / 'video-trans/python/cpython-test/bin/python3.12'; own.parent.mkdir(parents=True)
+            own.write_text(''); own.chmod(0o755)
+            python = runtime / 'bin/python'; python.symlink_to(own)   # as uv lays it out (1.3.8)
             self.assertFalse(readiness.runtime_ready())
             import hashlib   # the 0.7.5 receipt (lock hash only) no longer counts
             (runtime / '.verified-lock').write_text(hashlib.sha256((readiness.ROOT / 'requirements.lock').read_bytes()).hexdigest() + '\n')

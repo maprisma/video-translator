@@ -5,7 +5,8 @@ install() (setup.sh, which guided setup from the menu, the settings window and `
 setup` all run) holds an exclusive lock for the whole build, reads requirements.lock once into a
 private read-only snapshot, deletes the old receipt and runtime, installs exactly that snapshot
 and writes the receipt from the snapshot's SHA256. The receipt names that SHA256, the exact
-CPython version and the runtime folder. verified() accepts the runtime only when the receipt is
+CPython version and the runtime folder, and the setup policy (SETUP_POLICY); the runtime's
+bin/python must lead into its own interpreter folder (interpreters()). verified() accepts the runtime only when the receipt is
 a regular file of this user, read without following a link, whose text is exactly that line for
 the current lock; an old, partly built or foreign runtime, or one built from a lock that changed
 meanwhile, never runs. Without it, setup and status run on the system Python (SYSTEM_PYTHON);
@@ -29,6 +30,11 @@ import sys
 import tempfile
 
 PYTHON_VERSION = '3.12.14'
+# The setup policy the receipt names. 2 (1.3.8; Omarchy Video Trans 0.7.10, which shares this
+# runtime folder and writes the same receipt): uv runs in the allowlisted uv_env() and the
+# interpreter is downloaded into the runtime's own interpreter folder (interpreters()), never
+# reused from uv's shared one. A receipt of an older policy (or none) never matches.
+SETUP_POLICY = 2
 SYSTEM_PYTHON = '/usr/bin/python3'
 ROOT = Path(__file__).resolve().parent
 LOCK = ROOT / 'requirements.lock'
@@ -75,16 +81,25 @@ def python(root=None):
     return (root or runtime()) / 'bin/python'
 
 
+def interpreters(root=None):
+    """The runtime's own CPython folder (next to it: ~/.local/share/video-trans/python). Setup
+    deletes it and lets uv download the interpreter into it again on every rebuild (uv checks the
+    download against the SHA256 it ships), so no interpreter installed earlier, under an older
+    policy or by another tool, is ever reused."""
+    return (root or runtime()).parent / 'python'
+
+
 def current_digest():
     """SHA256 of requirements.lock as it is now (what the startup checks compare against)."""
     return hashlib.sha256(LOCK.read_bytes()).hexdigest()
 
 
 def expected(root=None, digest=None):
-    """The receipt line for a lock digest (default: the current lock), the interpreter version
-    and the runtime folder."""
+    """The receipt line for the setup policy, a lock digest (default: the current lock), the
+    interpreter version and the runtime folder."""
     digest = digest or current_digest()
-    return f'video-trans-runtime lock={digest} python={PYTHON_VERSION} path={root or runtime()}\n'
+    return (f'video-trans-runtime policy={SETUP_POLICY} lock={digest} python={PYTHON_VERSION} '
+            f'path={root or runtime()}\n')
 
 
 def read_receipt(root=None):
@@ -119,7 +134,20 @@ def verified(root=None, digest=None):
         if data is None or data != expected(root, digest).encode():
             return False
         exe = python(root)
-        return exe.is_file() and os.access(exe, os.X_OK)
+        if not (exe.is_file() and os.access(exe, os.X_OK)):
+            return False
+        # the interpreter is the one setup downloaded into the runtime's own folder: a real
+        # folder of this user (a link there, e.g. to uv's shared folder, never counts) holding a
+        # regular file of this user
+        folder = interpreters(root)
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        own, real = os.path.realpath(folder), os.path.realpath(exe)
+        if not real.startswith(own + os.sep):
+            return False
+        target = os.stat(real)
+        return stat.S_ISREG(target.st_mode) and target.st_uid == os.getuid()
     except OSError:
         return False
 
@@ -181,21 +209,33 @@ def snapshot_lock(folder):
     return path, hashlib.sha256(data).hexdigest()
 
 
+def _remove(path):
+    """A folder with everything in it, or a link or file itself (never followed); nothing if absent."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
 def discard(root):
-    """Receipt first, then the rest: a runtime being rebuilt is never certified. A link or file
-    where the runtime belongs is removed itself, never followed."""
+    """Receipt first, then the runtime, then its interpreter folder: a runtime being rebuilt is
+    never certified, and its interpreter is downloaded again. A link or file where either belongs
+    is removed itself, never followed."""
     try:
         info = os.lstat(root)
     except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(info.st_mode):
-        os.unlink(root)
-        return
-    try:
-        os.unlink(root / RECEIPT)
-    except FileNotFoundError:
-        pass
-    shutil.rmtree(root)
+        info = None
+    if info is not None and stat.S_ISDIR(info.st_mode):
+        try:
+            os.unlink(root / RECEIPT)
+        except FileNotFoundError:
+            pass
+    _remove(root)
+    _remove(interpreters(root))
 
 
 def install(root=None, uv='uv'):
@@ -212,9 +252,17 @@ def install(root=None, uv='uv'):
                 # and run in a minimal allowlisted environment inside the private temp folder, so
                 # inherited UV_* / PIP_* / PYTHON* variables or project files in the caller's cwd
                 # cannot change interpreter download metadata, mirrors, indexes or hash checks.
-                run = dict(check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,),
-                           cwd=private, env=uv_env())
                 target = Path(os.path.abspath(root))
+                # The interpreter goes into the runtime's own, freshly emptied folder (discard()
+                # above), downloaded through a private cache: uv's shared interpreters, possibly
+                # installed under an older policy, are never found or reused; no links in
+                # ~/.local/bin, no registry entries.
+                env = uv_env()
+                env.update(UV_PYTHON_INSTALL_DIR=str(interpreters(target)),
+                           UV_PYTHON_CACHE_DIR=str(Path(private) / 'python-cache'),
+                           UV_PYTHON_INSTALL_BIN='0', UV_PYTHON_INSTALL_REGISTRY='0')
+                run = dict(check=True, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,),
+                           cwd=private, env=env)
                 # Exact interpreter, uv-managed only (--managed-python): uv installs this CPython
                 # build only after checking it against the SHA256 it ships for that download.
                 subprocess.run([uv, 'venv', '--managed-python', '--python', PYTHON_VERSION,
