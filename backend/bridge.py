@@ -66,6 +66,28 @@ def save_offline(values):
     save_json(CONFIG / 'settings.json', settings)
 
 
+# Read and teardown requests: also sent to a controller left running through an app update.
+UPDATE_SAFE_ACTIONS = ('state', 'brief', 'overlay-state', 'overlay-geometry', 'release', 'stop', 'close',
+                       'clear', 'cancel-download')
+
+
+def for_current_controller(payload):
+    """PAYLOAD as it may go to the running controller. Its brief reply names the installed code it
+    started with (gui.STARTED_CODE); when that differs from the code installed now
+    (runtime_check.code_fingerprint(), this bridge's fresh copy), or is missing (a controller of
+    1.3.8 or earlier), the controller predates an app update: toggle becomes stop while its session
+    is open, anything else is refused, so it never gets a new start, model, download, output or
+    settings request. Raises FileNotFoundError/ConnectionRefusedError when no controller runs."""
+    import runtime_check
+    brief = request(dict(action='brief'))
+    installed = runtime_check.code_fingerprint()
+    if installed is not None and isinstance(brief, dict) and brief.get('code') == installed:
+        return payload
+    if payload.get('action') == 'toggle' and isinstance(brief, dict) and (brief.get('running') is True or brief.get('starting') is True):
+        return dict(action='stop')
+    raise RuntimeError(runtime_check.UPDATED_WHILE_RUNNING)
+
+
 def send(payload):
     """Send to the running controller; start it only for actions that need one."""
     import readiness
@@ -77,6 +99,8 @@ def send(payload):
         readiness.install_shortcuts()
         payload, action = dict(action='state'), 'state'
     try:
+        if action not in UPDATE_SAFE_ACTIONS:
+            payload = for_current_controller(payload)
         return request(payload)
     except (FileNotFoundError, ConnectionRefusedError):
         if action in OFFLINE_ACTIONS:

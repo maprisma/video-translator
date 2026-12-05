@@ -96,9 +96,53 @@ class CommandTests(unittest.TestCase):
         change.assert_called_once_with('auto_scroll', False)
 
     def test_refused_change_while_translating_is_an_error(self):
-        with patch.object(bridge, 'request', return_value=dict(running=True, settings=dict(target='German'))):
+        import runtime_check
+        with patch.object(bridge, 'request', return_value=dict(running=True, settings=dict(target='German'),
+                                                               code=runtime_check.code_fingerprint())):
             result = bridge.command(['target', 'French'])
         self.assertIn('stop captions', result['error'])
+
+    def controller(self, **brief):
+        """A stand-in for the controller socket: records every request, answers brief with BRIEF."""
+        sent = []
+
+        def answer(payload):
+            sent.append(payload)
+            return dict(brief) if payload.get('action') == 'brief' else dict(status='done')
+        return sent, patch.object(bridge, 'request', side_effect=answer)
+
+    def test_current_controller_gets_every_request(self):
+        import runtime_check
+        sent, stub = self.controller(running=False, starting=False, code=runtime_check.code_fingerprint())
+        with stub:
+            bridge.send(dict(action='start'))
+            bridge.send(dict(action='configure', settings=dict(target='French')))
+        self.assertEqual([p['action'] for p in sent], ['brief', 'start', 'brief', 'configure'])
+
+    def test_controller_from_before_an_update_gets_only_read_and_teardown_requests(self):
+        # its brief names other code than the installed one, or none at all (1.3.8 and earlier)
+        for code in ('0' * 64, None):
+            brief = dict(running=False, starting=False) | ({} if code is None else dict(code=code))
+            sent, stub = self.controller(**brief)
+            with stub, patch.object(bridge.subprocess, 'Popen') as popen:
+                for action in ('start', 'toggle', 'models', 'suggest', 'download', 'outputs', 'show'):
+                    with self.subTest(code=code, action=action), self.assertRaisesRegex(RuntimeError, 'updated while it was running'):
+                        bridge.send(dict(action=action))
+                with self.assertRaisesRegex(RuntimeError, 'updated while it was running'):
+                    bridge.send(dict(action='configure', settings=dict(target='French'), token='secret'))
+                for action in ('state', 'brief', 'stop', 'close', 'release', 'clear', 'cancel-download', 'overlay-state'):
+                    bridge.send(dict(action=action))
+            popen.assert_not_called()
+            self.assertEqual({p['action'] for p in sent} - {'brief'},
+                             {'state', 'stop', 'close', 'release', 'clear', 'cancel-download', 'overlay-state'})
+            self.assertFalse(any('token' in p or 'settings' in p for p in sent))
+
+    def test_toggle_stops_an_open_session_of_a_controller_from_before_an_update(self):
+        for flags in (dict(running=True, starting=False), dict(running=False, starting=True)):
+            sent, stub = self.controller(code='0' * 64, **flags)
+            with stub:
+                bridge.send(dict(action='toggle'))
+            self.assertEqual(sent, [dict(action='brief'), dict(action='stop')])
 
     def test_rejects_unknown_actions_and_values(self):
         for argv in (['dance'], ['target', 'Klingon'], ['input', 'Line in'], ['follow', 'maybe'], ['stop', 'now']):

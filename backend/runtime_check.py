@@ -238,6 +238,18 @@ def changed_since(started):
     return started is None or code_fingerprint() != started
 
 
+def worker_gate(started, worker_running, idle):
+    """What a controller does with a new action for its speech worker (start, models, suggest,
+    download, outputs), checked before anything else, also while a worker is already running.
+    None while the installed code is still the code it started with (STARTED). After an update:
+    'stop' when a pre-update worker runs idle (no captions, startup or download in progress): it is
+    stopped so it gets no more work; 'refuse' otherwise (no worker, or a running session, which
+    goes on until Stop). The action itself is never sent in either case."""
+    if not changed_since(started):
+        return None
+    return 'stop' if worker_running and idle else 'refuse'
+
+
 def snapshot_lock(folder):
     """requirements.lock read exactly once: its bytes go to a read-only file in a private folder
     and its SHA256 is taken from the same bytes. Returns (snapshot path, digest)."""

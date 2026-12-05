@@ -430,7 +430,31 @@ class EntryPointTests(Fixture):
         # the controller refuses a worker start once the installed code changed under it
         gui = (ROOT / 'gui.py').read_text()
         self.assertIn('STARTED_CODE = runtime_check.code_fingerprint()', gui)
-        self.assertLess(gui.index('runtime_check.changed_since(STARTED_CODE)'), gui.index("self.process.start('systemd-run'"))
+        self.assertLess(gui.index('runtime_check.worker_gate(STARTED_CODE'), gui.index("self.process.start('systemd-run'"))
+
+    def test_worker_gate_after_an_update(self):
+        code = self.home / 'backend'
+        code.mkdir()
+        (code / 'gui.py').write_text('a'); (code / 'requirements.lock').write_text('lock')
+        with patch.object(runtime_check, 'ROOT', code):
+            started = runtime_check.code_fingerprint()
+            for running in (False, True):
+                for idle in (False, True):
+                    self.assertIsNone(runtime_check.worker_gate(started, running, idle))
+            (code / 'gui.py').write_text('b')   # updated under the running controller
+            self.assertEqual(runtime_check.worker_gate(started, True, True), 'stop')      # idle pre-update worker
+            self.assertEqual(runtime_check.worker_gate(started, True, False), 'refuse')   # session goes on until Stop
+            self.assertEqual(runtime_check.worker_gate(started, False, True), 'refuse')   # no new worker
+            self.assertEqual(runtime_check.worker_gate(None, False, False), 'refuse')
+
+    def test_controller_gates_every_worker_action_first(self):
+        # gui.Window.send() asks worker_gate before it looks at the worker's state, so a worker that
+        # still runs gets nothing new after an update; the brief reply names the controller's code.
+        gui = (ROOT / 'gui.py').read_text()
+        send = gui[gui.index('    def send(self, action):'):gui.index('    def worker_error(')]
+        self.assertLess(send.index('runtime_check.worker_gate(STARTED_CODE'), send.index('self.process.state() == QProcess.NotRunning and'))
+        self.assertLess(send.index("if gate == 'stop':\n                self.stop_capture()"), send.index('self.process.write('))
+        self.assertIn('code=STARTED_CODE', gui[gui.index('    def brief_state(self):'):])
 
     def test_code_fingerprint_notices_an_update(self):
         code = self.home / 'backend'

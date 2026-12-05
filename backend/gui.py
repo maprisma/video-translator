@@ -108,6 +108,7 @@ class Window(QMainWindow):
         self.worker_scope = None
         self.owned_services = []  # provider services the worker started, until confirmed stopped
         self.forced_stop = False
+        self.updated = False   # a worker action was refused: the app was updated under this controller
         self.deadline = QTimer(self)
         self.deadline.setSingleShot(True)
         self.deadline.timeout.connect(self.deadline_passed)
@@ -418,6 +419,18 @@ class Window(QMainWindow):
     def send(self, action):
         if self.stopping:
             return False
+        # Before anything else, also when a worker already runs: a controller left running through
+        # an app update hands no new action to its worker (its code, and the worker's, may predate
+        # the installed version), and an idle pre-update worker is stopped (runtime_check.worker_gate).
+        idle = action in ('start', 'download') or not (self.running or self.starting or self.downloading)
+        gate = runtime_check.worker_gate(STARTED_CODE, self.process.state() != QProcess.NotRunning, idle)
+        if gate:
+            self.updated = True
+            self.last_error = runtime_check.UPDATED_WHILE_RUNNING
+            self.set_status(self.last_error)
+            if gate == 'stop':
+                self.stop_capture()
+            return False
         if self.process.state() == QProcess.NotRunning and (self.worker_scope or self.owned_services):
             # The previous worker's processes or service are not confirmed gone yet.
             self.end_worker_units()
@@ -426,11 +439,6 @@ class Window(QMainWindow):
         if action in ('start', 'models', 'suggest'):
             self.last_error = ''
         if self.process.state() == QProcess.NotRunning:
-            # A controller left running through an app update starts no worker: its code (and
-            # its copy of runtime_check) may predate the installed version.
-            if runtime_check.changed_since(STARTED_CODE):
-                self.set_status(runtime_check.UPDATED_WHILE_RUNNING)
-                return False
             # Each worker start checks the runtime's receipt again (for the message): setup may
             # have removed or be rebuilding the runtime since the controller started. The worker
             # itself is started through a fresh `runtime_check.py exec` (runtime_check.command),
@@ -465,7 +473,8 @@ class Window(QMainWindow):
             self.start.setEnabled(True)
             self.stop.setEnabled(False)
             self.settings_widget.setEnabled(True)
-            self.set_status('Worker failed to start. Press Set up now in the Maprisma Video Translator panel menu.')
+            self.set_status(runtime_check.UPDATED_WHILE_RUNNING if self.updated else
+                            'Worker failed to start. Press Set up now in the Maprisma Video Translator panel menu.')
 
     def refresh_models(self):
         self.save()
@@ -801,8 +810,10 @@ class Window(QMainWindow):
         """What the bar widget polls every 2 s: a small, fixed-shape reply (no model list,
         status or check text), since the shell reads it without a line-length cap."""
         target = self.target.currentText()
+        # code: the installed code this controller started with; the bridge sends a pre-update
+        # controller only read and teardown requests (bridge.for_current_controller).
         return dict(running=self.running is True, starting=self.starting is True,
-                    settings=dict(target=target if target in LANGUAGES else ''))
+                    settings=dict(target=target if target in LANGUAGES else ''), code=STARTED_CODE)
 
     def handle_request(self, request):
         action = request.get('action', 'state')
