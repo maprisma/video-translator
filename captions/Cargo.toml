@@ -6,7 +6,7 @@ license = "MIT"
 description = "Maprisma Video Translator's caption window on COSMIC: an overlay layer above all windows, fullscreen video too"
 
 [dependencies]
-maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.1.0", default-features = false, features = ["look"] }
+maprisma-kit = { git = "https://github.com/maprisma/maprisma-kit-rs", tag = "v0.3.0", default-features = false, features = ["look"] }
 maprisma-video-translator-control = { path = "../control" }
 serde_json = "1"
 libc = "0.2"

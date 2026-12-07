@@ -9,6 +9,7 @@ import 'dart:io' show Platform;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
+import 'package:maprisma_ui/update.dart';
 
 import 'app_look.dart';
 import 'app_theme.dart';
@@ -32,10 +33,16 @@ List<Option> withCurrent(List<Option> options, String? value, [String Function(S
 }
 
 class TranslatorPage extends StatefulWidget {
-  const TranslatorPage({super.key, required this.bridge, this.pollInterval = const Duration(milliseconds: 1500)});
+  const TranslatorPage({
+    super.key,
+    required this.bridge,
+    this.pollInterval = const Duration(milliseconds: 1500),
+    this.updater,
+  });
 
   final Bridge bridge;
   final Duration pollInterval;
+  final Updater? updater;
 
   @override
   State<TranslatorPage> createState() => _TranslatorPageState();
@@ -56,6 +63,7 @@ class _TranslatorPageState extends State<TranslatorPage> {
   final _endpointFocus = FocusNode();
   final _modelFocus = FocusNode();
   final _serverKey = GlobalKey();
+  final _updatesKey = GlobalKey();
   final _scroll = ScrollController();
 
   // Number fields wait 400 ms after the last change before they are saved.
@@ -198,6 +206,8 @@ class _TranslatorPageState extends State<TranslatorPage> {
     );
   }
 
+  String get _activeLanguage => interfaceLanguage == 'auto' ? systemLanguage() : interfaceLanguage;
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -209,6 +219,20 @@ class _TranslatorPageState extends State<TranslatorPage> {
                 controller: _scroll,
                 padding: const EdgeInsets.all(AppSpace.lg),
                 children: [
+                  if (widget.updater case final updater?)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: UpdateHeaderButton(
+                        updater: updater,
+                        language: _activeLanguage,
+                        onOpenSettings: () {
+                          final target = _updatesKey.currentContext;
+                          if (target != null) {
+                            unawaited(Scrollable.ensureVisible(target, duration: const Duration(milliseconds: 250)));
+                          }
+                        },
+                      ),
+                    ),
                   _languageGroup(),
                   _statusGroup(),
                   ?_stepGroup(),
@@ -218,6 +242,11 @@ class _TranslatorPageState extends State<TranslatorPage> {
                   _captionsGroup(),
                   _appearanceGroup(),
                   _shortcutsGroup(),
+                  if (widget.updater case final updater?)
+                    KeyedSubtree(
+                      key: _updatesKey,
+                      child: UpdateSettingsSection(updater: updater, language: _activeLanguage),
+                    ),
                 ],
               ),
             ),

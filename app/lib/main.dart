@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:maprisma_ui/update.dart';
 import 'package:maprisma_ui/window_style.dart';
 
 import 'app_theme.dart';
@@ -36,11 +37,19 @@ Future<void> main() async {
   desktopLook.value = await watcher.read();
   // The saved size before the window shows (it shows with the first frame).
   await appWindow.restore();
-  runApp(TranslatorApp(bridge: Bridge(), lookWatcher: watcher));
+  runApp(TranslatorApp(bridge: Bridge(), lookWatcher: watcher, startUpdater: true));
 }
 
 class TranslatorApp extends StatefulWidget {
-  const TranslatorApp({super.key, required this.bridge, this.desktopTheme, this.lookWatcher, this.onClose});
+  const TranslatorApp({
+    super.key,
+    required this.bridge,
+    this.desktopTheme,
+    this.lookWatcher,
+    this.onClose,
+    this.updater,
+    this.startUpdater = false,
+  });
 
   final Bridge bridge;
   final DesktopTheme? desktopTheme;
@@ -53,12 +62,21 @@ class TranslatorApp extends StatefulWidget {
   /// controller; captions on screen go on). Null: [appWindow]'s close.
   final VoidCallback? onClose;
 
+  /// Injectable self-update controller (tests pass a fake [Updater]).
+  final Updater? updater;
+
+  /// Starts scheduled update checks on mount (false by default so widget tests
+  /// never leak timers or perform network requests).
+  final bool startUpdater;
+
   @override
   State<TranslatorApp> createState() => _TranslatorAppState();
 }
 
 class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserver {
   late final DesktopTheme _desktop = widget.desktopTheme ?? DesktopTheme();
+  late final Updater _updater;
+  late final bool _ownsUpdater;
   Timer? _lookTimer;
   /// Maprisma Settings › App windows: see-through windows for all Maprisma apps (window_style.dart).
   WindowStyleWatcher? _windowStyle;
@@ -70,6 +88,20 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
   @override
   void initState() {
     super.initState();
+    _ownsUpdater = widget.updater == null;
+    _updater = widget.updater ??
+        Updater(
+          UpdateApp(
+            id: 'video',
+            repo: 'maprisma/video-translator',
+            assetPrefix: 'Maprisma-Video-Translator',
+            version: '1.3.10',
+          ),
+          language: interfaceLanguage == 'auto' ? systemLanguage() : interfaceLanguage,
+        );
+    if (widget.startUpdater) {
+      unawaited(_updater.start());
+    }
     _desktop.start();
     if (widget.lookWatcher != null) {
       WidgetsBinding.instance.addObserver(this);
@@ -84,6 +116,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
     _lookTimer?.cancel();
     _windowStyle?.dispose();
     _windowPlace?.dispose();
+    if (_ownsUpdater) _updater.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -133,7 +166,10 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
                 _desktop.syncHeader(Theme.of(context));
                 return ShotScope(child: child!);
               },
-              home: EscapeCloses(onClose: widget.onClose ?? appWindow.close, child: TranslatorPage(bridge: widget.bridge)),
+              home: EscapeCloses(
+                onClose: widget.onClose ?? appWindow.close,
+                child: TranslatorPage(bridge: widget.bridge, updater: _updater),
+              ),
             );
           },
         ),
