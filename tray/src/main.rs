@@ -1,4 +1,5 @@
 mod model;
+mod watcher;
 use maprisma_video_translator_control::*;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -84,6 +85,9 @@ impl Menu {
         let Some(item) = menu.find(id) else {
             return false;
         };
+        if event == "opened" && id == 0 {
+            REFRESH.notify_one();
+        }
         if event == "closed" && id == 0 {
             let _ = self.tx.send(model::Action {
                 requests: vec![json!({"action":"release"})],
@@ -164,9 +168,12 @@ impl Menu {
         errors
     }
     async fn about_to_show(&self, _id: i32) -> bool {
+        // The menu opens: its entries from the full state (LayoutUpdated follows when it differs).
+        REFRESH.notify_one();
         false
     }
     async fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+        REFRESH.notify_one();
         let s = self.state.lock().await;
         let menu = model::menu(&s.value, s.busy);
         (
@@ -315,7 +322,60 @@ async fn publish(
     }
     Ok(())
 }
-#[tokio::main]
+/// Ask for the full state now (the menu opens).
+static REFRESH: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// What the full state is made from while no caption controller runs (the bridge's offline
+/// state): its settings and API keys (video-trans/settings.json, credentials.json) and the guided
+/// setup's progress file; plus whether a controller runs.
+type Stamp = Option<(std::time::SystemTime, u64, u64)>;
+#[derive(Clone, Debug, PartialEq)]
+struct Idle {
+    controller: bool,
+    files: Vec<Stamp>,
+}
+fn stamp(path: &std::path::Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+fn idle_files(config_home: Option<std::ffi::OsString>, runtime: Option<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let config = config_home
+        .filter(|c| !c.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"))
+        .join("video-trans");
+    let mut files = vec![config.join("settings.json"), config.join("credentials.json")];
+    if let Some(runtime) = runtime {
+        let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX);
+        files.push(runtime.join(format!("video-trans-setup-{uid}.json")));
+    }
+    files
+}
+fn idle_now(controller: bool, files: &[std::path::PathBuf]) -> Idle {
+    Idle { controller, files: files.iter().map(|f| stamp(f)).collect() }
+}
+/// The full state through the bridge (`bash bridge.sh`) every poll only while it moves: the
+/// caption controller runs, or a guided setup does. Otherwise only when what it is made from
+/// changed since the last good answer.
+fn needs_full(value: &Value, now: &Idle, last: Option<&Idle>) -> bool {
+    now.controller || flag(&value["setup"], "busy") || last != Some(now)
+}
+/// Starts a program and reaps it when it ends (a `--toggle` ends at once), on the tray's one
+/// thread.
+fn start(program: std::path::PathBuf, args: &[&str]) {
+    if let Ok(mut child) = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+}
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(State {
         value: Value::Null,
@@ -347,51 +407,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let _captions = tokio::spawn(run_captions());
-    // Checking the unique owner also handles Plasma starting after us and watcher restarts.
-    let watcher_connection = connection.clone();
-    tokio::spawn(async move {
-        let mut registered = String::new();
-        loop {
-            let dbus = zbus::fdo::DBusProxy::new(&watcher_connection).await;
-            let owner = match dbus {
-                Ok(p) => p
-                    .get_name_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
-                    .await
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            if owner.is_empty() {
-                registered.clear();
-            } else if owner != registered {
-                if let Ok(proxy) = zbus::Proxy::new(
-                    &watcher_connection,
-                    owner.as_str(),
-                    "/StatusNotifierWatcher",
-                    "org.kde.StatusNotifierWatcher",
-                )
-                .await
-                {
-                    if proxy
-                        .call::<_, _, ()>(
-                            "RegisterStatusNotifierItem",
-                            &("com.maprisma.VideoTranslator.Tray",),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        registered = owner;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+    // Registered now and whenever a StatusNotifierWatcher (re)appears (Plasma or the shell
+    // restarted): the bus signals it, nothing is polled.
+    tokio::spawn(watcher::keep_registered(connection.clone(), "com.maprisma.VideoTranslator.Tray".into()));
+    // Every 1.5 s. While no controller runs and no setup does, nothing is started: the
+    // controller's socket is looked at (as the applet does while its popup is closed) and the
+    // files the offline state comes from are stat'ed; the full state is asked again when one of
+    // them changed, the controller came or went, or the menu opens.
+    let files = idle_files(std::env::var_os("XDG_CONFIG_HOME"), runtime_dir().ok());
+    let mut last_idle: Option<Idle> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(1500));
     loop {
         tokio::select! {
             _=poll.tick()=> {
+                let now = idle_now(brief().await.is_some(), &files);
+                let current = state.lock().await.value.clone();
+                if needs_full(&current, &now, last_idle.as_ref()) {
+                    let value=request(json!({"action":"state"})).await;
+                    if value.get("settings").is_some() {
+                        last_idle = Some(now);
+                        publish(&connection,&state,value,false).await?;
+                    }
+                } else if state.lock().await.language != i18n::language() {
+                    // The interface language changed: the labels again, from the same state.
+                    publish(&connection,&state,current,false).await?;
+                }
+            }
+            _ = REFRESH.notified() => {
                 let value=request(json!({"action":"state"})).await;
                 if value.get("settings").is_some() {publish(&connection,&state,value,false).await?;}
             }
@@ -404,7 +446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if action.window {
                     let app = sibling("maprisma-video-translator");
-                    if action.toggle {spawn_args(app, &["--toggle"]);} else {spawn(app);}
+                    if action.toggle {start(app, &["--toggle"]);} else {start(app, &[]);}
                 }
                 let value=state.lock().await.value.clone(); publish(&connection,&state,value,false).await?;
             }
@@ -429,6 +471,31 @@ mod tests {
         let filtered = properties(&check, &["toggle-state".into()]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(i32::try_from(filtered["toggle-state"].try_clone().unwrap()).unwrap(), 1);
+    }
+
+    #[test]
+    fn full_state_only_while_it_moves_or_its_files_changed() {
+        let dir = std::env::temp_dir().join(format!("vt-tray-idle-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("config/video-trans")).unwrap();
+        let files = idle_files(Some(dir.join("config").into()), Some(dir.clone()));
+        assert_eq!(files[0], dir.join("config/video-trans/settings.json"));
+        assert_eq!(files.len(), 3);
+        let off = json!({"settings":{},"running":false});
+        let first = idle_now(false, &files);
+        assert!(needs_full(&off, &first, None), "the first poll asks");
+        assert!(!needs_full(&off, &idle_now(false, &files), Some(&first)), "nothing changed: no bridge");
+        std::fs::write(&files[0], "{}").unwrap();
+        let saved = idle_now(false, &files);
+        assert!(needs_full(&off, &saved, Some(&first)), "settings saved");
+        assert!(!needs_full(&off, &idle_now(false, &files), Some(&saved)));
+        assert!(needs_full(&off, &idle_now(true, &files), Some(&saved)), "a controller runs");
+        let gone = idle_now(false, &files);
+        assert!(needs_full(&off, &gone, Some(&idle_now(true, &files))), "the controller went away");
+        let setup = json!({"settings":{},"setup":{"busy":true}});
+        assert!(needs_full(&setup, &gone, Some(&gone)), "a guided setup runs");
+        std::fs::write(&files[2], "{\"busy\":true}").unwrap();
+        assert!(needs_full(&off, &idle_now(false, &files), Some(&gone)), "a setup started");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

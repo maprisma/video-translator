@@ -83,17 +83,35 @@ pub fn save_interface(key: &str, value: Value) -> std::io::Result<()> {
     }
     crate::write_atomically(&path, settings.to_string().as_bytes())
 }
+/// The interface file's path and stamp (modification time, size, inode) when [language] last
+/// read it, with its answer: every `tr` asks, the file is read again only when it changed.
+type LanguageCache = Option<(PathBuf, Option<(std::time::SystemTime, u64, u64)>, String)>;
+static LANGUAGE: std::sync::Mutex<LanguageCache> = std::sync::Mutex::new(None);
 pub fn language() -> String {
-    let selected = std::fs::read_to_string(settings_path())
+    use std::os::unix::fs::MetadataExt;
+    let file = settings_path();
+    let stamp = std::fs::metadata(&file)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len(), m.ino())));
+    let mut cache = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, seen, code)) = cache.as_ref()
+        && *path == file
+        && *seen == stamp
+    {
+        return code.clone();
+    }
+    let selected = std::fs::read_to_string(&file)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v["language"].as_str().map(str::to_owned))
         .unwrap_or_default();
-    if CODES.contains(&selected.as_str()) {
+    let code = if CODES.contains(&selected.as_str()) {
         selected
     } else {
         system_language(&std::env::vars().collect())
-    }
+    };
+    *cache = Some((file, stamp, code.clone()));
+    code
 }
 pub fn tr(english: &str) -> String {
     let catalog = &CATALOGS[&language()];
