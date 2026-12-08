@@ -324,13 +324,46 @@ async fn publish(
 }
 /// Ask for the full state now (the menu opens).
 static REFRESH: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// The window's GApplication id: it owns this name on the session bus while it runs.
+const WINDOW_NAME: &str = "com.maprisma.VideoTranslator";
+/// The window runs (shown or hidden), told by the bus (NameOwnerChanged), not polled.
+static WINDOW_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Keeps [WINDOW_OPEN] up to date. Runs forever.
+async fn follow_window(connection: Connection) {
+    loop {
+        let _ = watch_window(&connection).await;
+        // Only when the bus itself failed us: count the window as open (the full poll, as
+        // before) and start over in a while.
+        WINDOW_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+async fn watch_window(connection: &Connection) -> Option<()> {
+    use futures_util::StreamExt;
+    let dbus = zbus::fdo::DBusProxy::builder(connection)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
+    // Listen first, so a window that starts during the first look is not missed.
+    let mut changes = dbus.receive_name_owner_changed_with_args(&[(0, WINDOW_NAME)]).await.ok()?;
+    let open = dbus.name_has_owner(WINDOW_NAME.try_into().ok()?).await.ok()?;
+    WINDOW_OPEN.store(open, std::sync::atomic::Ordering::Relaxed);
+    while let Some(signal) = changes.next().await {
+        if let Ok(args) = signal.args() {
+            WINDOW_OPEN.store(args.new_owner().is_some(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    None
+}
 /// What the full state is made from while no caption controller runs (the bridge's offline
 /// state): its settings and API keys (video-trans/settings.json, credentials.json) and the guided
-/// setup's progress file; plus whether a controller runs.
+/// setup's progress file; plus whether a controller runs and whether the window does.
 type Stamp = Option<(std::time::SystemTime, u64, u64)>;
 #[derive(Clone, Debug, PartialEq)]
 struct Idle {
     controller: bool,
+    window: bool,
     files: Vec<Stamp>,
 }
 fn stamp(path: &std::path::Path) -> Stamp {
@@ -351,14 +384,17 @@ fn idle_files(config_home: Option<std::ffi::OsString>, runtime: Option<std::path
     }
     files
 }
-fn idle_now(controller: bool, files: &[std::path::PathBuf]) -> Idle {
-    Idle { controller, files: files.iter().map(|f| stamp(f)).collect() }
+fn idle_now(controller: bool, window: bool, files: &[std::path::PathBuf]) -> Idle {
+    Idle { controller, window, files: files.iter().map(|f| stamp(f)).collect() }
 }
-/// The full state through the bridge (`bash bridge.sh`) every poll only while it moves: the
-/// caption controller runs, or a guided setup does. Otherwise only when what it is made from
-/// changed since the last good answer.
+/// The full state through the bridge (`bash bridge.sh`) every poll while it can move: the
+/// caption controller runs, the window runs (it can start downloads or setup on its own), a
+/// guided setup runs, or the state shown is a live one (running, starting, overlay, downloading,
+/// stopping: until the bridge says otherwise, also when the controller is gone without a word).
+/// Otherwise only when what it is made from changed since the last good answer.
 fn needs_full(value: &Value, now: &Idle, last: Option<&Idle>) -> bool {
-    now.controller || flag(&value["setup"], "busy") || last != Some(now)
+    let live = ["running", "starting", "overlay", "downloading", "stopping"].iter().any(|k| flag(value, k));
+    now.controller || now.window || live || flag(&value["setup"], "busy") || last != Some(now)
 }
 /// Starts a program and reaps it when it ends (a `--toggle` ends at once), on the tray's one
 /// thread.
@@ -414,13 +450,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // controller's socket is looked at (as the applet does while its popup is closed) and the
     // files the offline state comes from are stat'ed; the full state is asked again when one of
     // them changed, the controller came or went, or the menu opens.
+    tokio::spawn(follow_window(connection.clone()));
     let files = idle_files(std::env::var_os("XDG_CONFIG_HOME"), runtime_dir().ok());
     let mut last_idle: Option<Idle> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(1500));
     loop {
         tokio::select! {
             _=poll.tick()=> {
-                let now = idle_now(brief().await.is_some(), &files);
+                let now = idle_now(brief().await.is_some(), WINDOW_OPEN.load(std::sync::atomic::Ordering::Relaxed), &files);
                 let current = state.lock().await.value.clone();
                 if needs_full(&current, &now, last_idle.as_ref()) {
                     let value=request(json!({"action":"state"})).await;
@@ -436,6 +473,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = REFRESH.notified() => {
                 let value=request(json!({"action":"state"})).await;
                 if value.get("settings").is_some() {publish(&connection,&state,value,false).await?;}
+                // whatever it showed: the next poll asks again
+                last_idle = None;
             }
             Some(action)=rx.recv()=> {
                 let value=state.lock().await.value.clone(); publish(&connection,&state,value,true).await?;
@@ -449,6 +488,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if action.toggle {start(app, &["--toggle"]);} else {start(app, &[]);}
                 }
                 let value=state.lock().await.value.clone(); publish(&connection,&state,value,false).await?;
+                // an action changes things: the next poll asks again
+                last_idle = None;
             }
         }
     }
@@ -481,21 +522,43 @@ mod tests {
         assert_eq!(files[0], dir.join("config/video-trans/settings.json"));
         assert_eq!(files.len(), 3);
         let off = json!({"settings":{},"running":false});
-        let first = idle_now(false, &files);
+        let first = idle_now(false, false, &files);
         assert!(needs_full(&off, &first, None), "the first poll asks");
-        assert!(!needs_full(&off, &idle_now(false, &files), Some(&first)), "nothing changed: no bridge");
+        assert!(!needs_full(&off, &idle_now(false, false, &files), Some(&first)), "nothing changed: no bridge");
         std::fs::write(&files[0], "{}").unwrap();
-        let saved = idle_now(false, &files);
+        let saved = idle_now(false, false, &files);
         assert!(needs_full(&off, &saved, Some(&first)), "settings saved");
-        assert!(!needs_full(&off, &idle_now(false, &files), Some(&saved)));
-        assert!(needs_full(&off, &idle_now(true, &files), Some(&saved)), "a controller runs");
-        let gone = idle_now(false, &files);
-        assert!(needs_full(&off, &gone, Some(&idle_now(true, &files))), "the controller went away");
+        assert!(!needs_full(&off, &idle_now(false, false, &files), Some(&saved)));
+        assert!(needs_full(&off, &idle_now(true, false, &files), Some(&saved)), "a controller runs");
+        let gone = idle_now(false, false, &files);
+        assert!(needs_full(&off, &gone, Some(&idle_now(true, false, &files))), "the controller went away");
         let setup = json!({"settings":{},"setup":{"busy":true}});
         assert!(needs_full(&setup, &gone, Some(&gone)), "a guided setup runs");
         std::fs::write(&files[2], "{\"busy\":true}").unwrap();
-        assert!(needs_full(&off, &idle_now(false, &files), Some(&gone)), "a setup started");
+        assert!(needs_full(&off, &idle_now(false, false, &files), Some(&gone)), "a setup started");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn full_state_every_poll_while_the_window_runs() {
+        let off = json!({"settings":{},"running":false});
+        let open = idle_now(false, true, &[]);
+        assert!(needs_full(&off, &open, Some(&open)), "the window can start work on its own");
+        let closed = idle_now(false, false, &[]);
+        assert!(needs_full(&off, &closed, Some(&open)), "the window closed: once more");
+        assert!(!needs_full(&off, &closed, Some(&closed)));
+    }
+
+    #[test]
+    fn a_live_state_is_asked_again_until_the_bridge_says_otherwise() {
+        // A controller's snapshot published by a menu action or the menu opening, the
+        // controller gone before the next poll: nothing else changed, still asked.
+        let idle = idle_now(false, false, &[]);
+        for key in ["running", "starting", "overlay", "downloading", "stopping"] {
+            let live = json!({"settings":{}, key: true});
+            assert!(needs_full(&live, &idle, Some(&idle)), "{key}");
+        }
+        assert!(!needs_full(&json!({"settings":{},"running":false}), &idle, Some(&idle)));
     }
 
     #[test]
