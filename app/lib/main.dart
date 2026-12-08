@@ -95,7 +95,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
             id: 'video',
             repo: 'maprisma/video-translator',
             assetPrefix: 'Maprisma-Video-Translator',
-            version: '1.3.12',
+            version: '1.3.13',
           ),
           language: interfaceLanguage == 'auto' ? systemLanguage() : interfaceLanguage,
         );
