@@ -192,7 +192,22 @@ def local_available(kind, url):
         return False
     if kind == 'Ollama':
         return answers(url, '/api/tags') or user_service('ollama.service') or bool(shutil.which('ollama'))
-    return answers(url, '/health') or user_service('llama-server.service')
+    # only with a model it can load: a router listing presets without a GGUF file, or a fresh
+    # install without models, is not available (nothing is downloaded)
+    state = core.llama_running_state(url)
+    if state is not None:
+        return state == 'loadable'
+    if answers(url, '/health'):
+        return True
+    return user_service('llama-server.service') and core.llama_offline_ready()
+
+
+def llama_without_models(url):
+    """llama.cpp is there (answering, or a user service) but has no model it can load."""
+    state = core.llama_running_state(url)
+    if state is not None:
+        return state != 'loadable'
+    return user_service('llama-server.service') and not core.llama_offline_ready()
 
 
 def default_device(kind):
@@ -283,6 +298,9 @@ def provider_step(settings, key_ready):
     if local_available(other, ENDPOINTS[other]):
         fixes.append(dict(label='Use ' + other + ' instead', settings=dict(provider=other, endpoint=ENDPOINTS[other], model='')))
     fixes.append(online)
+    if kind == 'llama.cpp' and llama_without_models(url):
+        problem = core.llama_no_models_message(running=core.llama_running_state(url) is not None)
+        return step('provider', 'Translation provider', problem, fixes)
     problem = (f'{kind} is not installed or has no user service. ' +
                ('Use ' + other + ', which is installed.' if len(fixes) > 1 else
                 'Install llama.cpp or Ollama, or connect an online provider.'))

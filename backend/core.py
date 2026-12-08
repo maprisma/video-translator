@@ -103,10 +103,10 @@ def read_theme(accent='blue'):
 
 def local_provider_choice(preferred, llama_ready=None):
     """The local translator for "Choose automatically". llama.cpp only when it has a model it can
-    load (llama_ready(), by default llama_models_on_disk() is not False); otherwise Ollama when it
+    load (llama_ready(), by default llama_has_models()); otherwise Ollama when it
     is installed. A llama.cpp without models is never picked over Ollama, and nothing downloads."""
     if llama_ready is None:
-        llama_ready = lambda: llama_models_on_disk() is not False
+        llama_ready = llama_has_models
     has_llama, has_ollama = bool(shutil.which('llama-server')), bool(shutil.which('ollama'))
     if preferred == 'Ollama':
         return preferred
@@ -510,6 +510,57 @@ def llama_models_on_disk(env=None, limit=2000):
     return False
 
 
+def llama_user_service():
+    """A llama-server.service user unit exists (someone set llama.cpp up as a service)."""
+    try:
+        return subprocess.run(['systemctl', '--user', 'cat', 'llama-server.service'], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def llama_running_state(url='http://127.0.0.1:8080', timeout=1.0, limit=1024 * 1024):
+    """The model state (local_server_models_state) of a llama.cpp server of this account that
+    answers on loopback [url] now with an OpenAI model list; None when nothing (of ours) answers
+    with one. Only reads /v1/models; nothing is loaded or downloaded."""
+    import json
+    import urllib.request
+    parsed = urlparse(str(url or '').strip())
+    if parsed.scheme != 'http' or not parsed.hostname or not is_loopback_host(parsed.hostname):
+        return None
+    port = parsed.port or 80
+    try:
+        require_own_listener(port)
+        base = url.rstrip('/')
+        path = '/models' if base.endswith('/v1') else '/v1/models'
+        with urllib.request.urlopen(base + path, timeout=timeout) as reply:
+            data = json.loads(reply.read(limit + 1)[:limit])
+    except (PermissionError, ConnectionError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('data'), list):
+        return None
+    return local_server_models_state(rows_of(data, 'data'))
+
+
+def llama_offline_ready(env=None, on_disk=None, service=None):
+    """Whether a llama.cpp that is not running now may be started for its models: its models
+    folder holds a GGUF file; with no folder configured (a fresh user) only when a
+    llama-server.service the user set up exists (its models are listed once it runs)."""
+    disk = (on_disk or llama_models_on_disk)(env=env)
+    if disk is not None:
+        return disk
+    return (service or llama_user_service)()
+
+
+def llama_has_models(url='http://127.0.0.1:8080', env=None):
+    """llama.cpp can translate: a running server lists a loadable model, or (not running) it may be
+    started for its models (llama_offline_ready)."""
+    state = llama_running_state(url)
+    if state is not None:
+        return state == 'loadable'
+    return llama_offline_ready(env=env)
+
+
 def is_loopback_host(host):
     """True only for 127.0.0.0/8, ::1 and the name localhost when every address it resolves to is
     one of those. Any other name or address counts as remote, even on this network."""
@@ -845,7 +896,8 @@ class Provider:
             pass
         if self.kind == 'llama.cpp':
             # Installed is not enough: a router without a model file in its folder can load nothing.
-            if llama_models_on_disk() is False:
+            # No folder configured (a fresh user) and no service set up: nothing to start for.
+            if not llama_offline_ready():
                 raise ValueError(llama_no_models_message(running=False))
             unit = 'llama-server.service'
             already_active = subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit], capture_output=True, timeout=5).returncode == 0

@@ -75,6 +75,29 @@ class StepTests(unittest.TestCase):
         self.assertEqual(step['fixes'][0]['settings']['provider'], 'Ollama')
         self.assertEqual(step['fixes'][-1]['panel'], 'provider')
 
+    def test_llama_without_models_is_not_ready_and_offers_ollama(self):
+        self.patches[5].stop()   # the real local_available
+        try:
+            with patch.object(readiness.core, 'llama_running_state', side_effect=lambda url: 'not_loadable' if ':8080' in url else None), \
+                    patch.object(readiness, 'answers', side_effect=lambda url, path: True), \
+                    patch.object(readiness, 'user_service', return_value=True), \
+                    patch.object(readiness.core, 'llama_offline_ready', return_value=False), \
+                    patch.object(readiness.core, 'llama_no_models_message', return_value='llama.cpp is running — no models in ~/m yet.'):
+                self.assertFalse(readiness.local_available('llama.cpp', 'http://127.0.0.1:8080'))
+                step = self.failed(self.state())[0]
+            self.assertEqual(step['id'], 'provider')
+            self.assertEqual(step['problem'], 'llama.cpp is running — no models in ~/m yet.')
+            self.assertEqual(step['fixes'][0]['settings']['provider'], 'Ollama')
+            # a fresh user: no server, no models folder, no service
+            with patch.object(readiness.core, 'llama_running_state', return_value=None), \
+                    patch.object(readiness, 'answers', return_value=False), \
+                    patch.object(readiness, 'user_service', return_value=False):
+                self.assertFalse(readiness.local_available('llama.cpp', 'http://127.0.0.1:8080'))
+            with patch.object(readiness.core, 'llama_running_state', return_value='loadable'):
+                self.assertTrue(readiness.local_available('llama.cpp', 'http://127.0.0.1:8080'))
+        finally:
+            self.patches[5].start()
+
     def test_online_needs_token_then_model(self):
         online = dict(provider='Online', endpoint='https://api.openai.com/v1', model='')
         self.assertEqual(self.failed(self.state(**online))[0]['fixes'][0]['panel'], 'provider')

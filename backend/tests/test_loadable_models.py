@@ -1,5 +1,6 @@
 """Only loadable llama.cpp models count (mirrors Maprisma Kit 0.4.3 loadable_models_test.dart).
 No real llama-server is asked: requests, systemctl and the config folder are all faked."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -227,12 +228,73 @@ class AutomaticTests(unittest.TestCase):
             self.assertEqual(local_provider_choice('llama.cpp', llama_ready=lambda: False), 'llama.cpp')
 
     def test_default_readiness_reads_the_models_folder(self):
-        with patch('core.shutil.which', side_effect=self.which('llama-server', 'ollama')), \
-                patch('core.llama_models_on_disk', return_value=False):
+        which = patch('core.shutil.which', side_effect=self.which('llama-server', 'ollama'))
+        offline = patch('core.llama_running_state', return_value=None)
+        with which, offline, patch('core.llama_models_on_disk', return_value=False):
             self.assertEqual(local_provider_choice('Online'), 'Ollama')
-        with patch('core.shutil.which', side_effect=self.which('llama-server', 'ollama')), \
-                patch('core.llama_models_on_disk', return_value=None):   # no folder configured: unknown
+        # no folder configured and no llama-server.service: a fresh user, Ollama is picked
+        with which, offline, patch('core.llama_models_on_disk', return_value=None), \
+                patch('core.llama_user_service', return_value=False):
+            self.assertEqual(local_provider_choice('Online'), 'Ollama')
+            self.assertEqual(local_provider_choice('llama.cpp'), 'Ollama')
+        # no folder configured but a service the user set up: its models are listed once it runs
+        with which, offline, patch('core.llama_models_on_disk', return_value=None), \
+                patch('core.llama_user_service', return_value=True):
             self.assertEqual(local_provider_choice('Online'), 'llama.cpp')
+
+    def test_a_running_router_decides_by_its_list(self):
+        which = patch('core.shutil.which', side_effect=self.which('llama-server', 'ollama'))
+        # stale presets while server.env is missing or disagrees: skipped for Ollama
+        with which, patch('core.llama_running_state', return_value='not_loadable'), \
+                patch('core.llama_models_on_disk', return_value=True), patch('core.llama_user_service', return_value=True):
+            self.assertEqual(local_provider_choice('Online'), 'Ollama')
+        with which, patch('core.llama_running_state', return_value='loadable'), \
+                patch('core.llama_models_on_disk', return_value=None), patch('core.llama_user_service', return_value=False):
+            self.assertEqual(local_provider_choice('Online'), 'llama.cpp')
+
+
+class RunningStateTests(unittest.TestCase):
+    """llama_running_state against a fake router on a free loopback port (never :8080)."""
+    def serve(self, body):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}'
+
+    def test_states(self):
+        from core import llama_running_state
+        preset = router('preset', BASE + ['--alias', 'x'])
+        found = router('models_dir', BASE + ['--model', '/m/a.gguf'])
+        self.assertEqual(llama_running_state(self.serve({'data': [preset]})), 'not_loadable')
+        self.assertEqual(llama_running_state(self.serve({'data': [preset, found]})), 'loadable')
+        self.assertEqual(llama_running_state(self.serve({'data': []})), 'none')
+        self.assertIsNone(llama_running_state(self.serve({'status': 'ok'})))   # no model list
+        self.assertIsNone(llama_running_state('https://example.com'))           # never remote
+
+    def test_no_service_start_for_a_fresh_user(self):
+        provider = Provider(DEFAULTS | dict(provider='llama.cpp', model=''))
+        with patch.object(provider, 'request', side_effect=RuntimeError('offline')), \
+                patch('core.llama_models_on_disk', return_value=None), patch('core.llama_user_service', return_value=False), \
+                patch('core.subprocess.run') as run:
+            with self.assertRaises(ValueError) as caught:
+                provider.ensure_service()
+        run.assert_not_called()
+        self.assertIn('no models', str(caught.exception))
 
 
 if __name__ == '__main__':

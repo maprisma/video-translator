@@ -13,9 +13,12 @@ from core import Provider, capture_command, playback_outputs, microphone_inputs,
 
 def setUpModule():
     # Never read the real llama.cpp models folder: provider tests must not depend on this PC.
-    patcher = patch('core.llama_models_on_disk', return_value=None)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+    # Nor ask a real llama-server or systemd: no server answers, a user service is set up.
+    for patcher in (patch('core.llama_models_on_disk', return_value=None),
+                    patch('core.llama_running_state', return_value=None),
+                    patch('core.llama_user_service', return_value=True)):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 class PlaybackTests(unittest.TestCase):
