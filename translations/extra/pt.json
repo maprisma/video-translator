@@ -296,5 +296,8 @@
   "No suitable text model found. Download an instruction/translation model first.": "Não foi encontrado um modelo de texto adequado. Transfere primeiro um modelo de instruções/tradução.",
   "The selected translation model is unavailable. Refresh models or use Choose automatically.": "O modelo de tradução selecionado está indisponível. Atualiza os modelos ou usa Escolher automaticamente.",
   "Maprisma Video Translator was updated while it was running: press Stop to close it, then start it again (the new version checks its runtime first).": "O Maprisma Video Translator foi atualizado enquanto estava em execução: prima Parar para o fechar e depois inicie-o de novo (a nova versão verifica primeiro o seu ambiente de execução).",
-  "Could not confirm that the server on this loopback port belongs to your user account; refusing to send text to it.": "Não foi possível confirmar que o servidor nesta porta loopback pertence à sua conta de utilizador; envio de texto recusado."
+  "Could not confirm that the server on this loopback port belongs to your user account; refusing to send text to it.": "Não foi possível confirmar que o servidor nesta porta loopback pertence à sua conta de utilizador; envio de texto recusado.",
+  "llama.cpp is running — no models in {0} yet.": "O llama.cpp está em execução — ainda não há modelos em {0}.",
+  "llama.cpp has no models in {0} yet.": "O llama.cpp ainda não tem modelos em {0}.",
+  "its model folder": "sua pasta de modelos"
 }

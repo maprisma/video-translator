@@ -226,6 +226,12 @@ mod tests {
             ),
             Some(vec!["small".into(), "480 MB".into()])
         );
+        let empty = "llama.cpp is running — no models in {0} yet.";
+        assert_eq!(
+            capture(empty, "llama.cpp is running — no models in ~/Models yet."),
+            Some(vec!["~/Models".into()])
+        );
+        assert!(nested(empty, 0) && nested("llama.cpp has no models in {0} yet.", 0));
     }
 }
 
@@ -236,6 +242,8 @@ fn nested(key: &str, index: usize) -> bool {
             | "{0} and {1}"
             | "{0} · worker stopped"
             | "Runtime setup failed: {0}"
+            | "llama.cpp is running — no models in {0} yet."
+            | "llama.cpp has no models in {0} yet."
     ) || (key == "{0} is not installed or has no user service. {1}" && index == 1)
         || key == "Enter the API key or bearer token for {0}."
 }

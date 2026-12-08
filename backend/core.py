@@ -101,13 +101,23 @@ def read_theme(accent='blue'):
                 border_width=2, background_transparency=15)
 
 
-def local_provider_choice(preferred):
-    if preferred in ('llama.cpp', 'Ollama'):
+def local_provider_choice(preferred, llama_ready=None):
+    """The local translator for "Choose automatically". llama.cpp only when it has a model it can
+    load (llama_ready(), by default llama_models_on_disk() is not False); otherwise Ollama when it
+    is installed. A llama.cpp without models is never picked over Ollama, and nothing downloads."""
+    if llama_ready is None:
+        llama_ready = lambda: llama_models_on_disk() is not False
+    has_llama, has_ollama = bool(shutil.which('llama-server')), bool(shutil.which('ollama'))
+    if preferred == 'Ollama':
         return preferred
-    if shutil.which('llama-server'):
+    if preferred == 'llama.cpp' and not (has_ollama and not llama_ready()):
+        return preferred
+    if has_llama and llama_ready():
         return 'llama.cpp'
-    if shutil.which('ollama'):
+    if has_ollama:
         return 'Ollama'
+    if has_llama:
+        raise ValueError(llama_no_models_message(running=False))
     raise ValueError('No llama.cpp or Ollama installation detected. Install llama.cpp or Ollama first.')
 
 
@@ -327,6 +337,177 @@ def clean_model_ids(ids):
             if len(out) >= MAX_MODELS:
                 break
     return out
+
+
+# --- which models a local model server can actually load ---------------------------------------
+# Mirrors localServerModelLoadable of Maprisma Kit 0.4.3 (maprisma_core_kit/ai.dart). A llama.cpp
+# router (llama-server --models-preset models.ini) lists every [section] of models.ini in
+# /v1/models, also when no GGUF file exists for it: such a row has source "preset" and a status
+# whose args carry no model argument. Only loadable rows count as models, so a fresh install
+# without models offers none. Nothing here downloads a model.
+_MODEL_FLAGS = {'-m', '--model', '-hf', '-hfr', '--hf-repo', '-mu', '--model-url', '-dr', '--docker-repo'}
+_ALIAS_FLAGS = {'-a', '--alias'}
+_LIVE_STATES = {'loaded', 'loading', 'sleeping'}
+_MISSING_STATES = {'incomplete', 'downloading', 'download_failed', 'failed'}
+
+
+def _model_value(value):
+    """A usable flag value: not empty or blank, and no flag itself."""
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    return bool(value) and not value.startswith('-')
+
+
+def _shortcut_flag(arg):
+    """A built-in model shortcut (--gpt-oss-20b-default, --fim-qwen-7b-spec, ...); not
+    --spec-default, which only turns on speculative decoding, and not a bare --default."""
+    if not arg.startswith('--') or arg == '--spec-default':
+        return False
+    stem = arg[2:]
+    if stem.endswith('-default'):
+        return len(stem) > len('-default')
+    return stem.startswith('fim-') and stem.endswith('-spec')
+
+
+def _names_model(args):
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if isinstance(arg, str):
+            if arg in _ALIAS_FLAGS:
+                i += 2   # its value is a name, never a flag
+                continue
+            if _shortcut_flag(arg):
+                return True
+            if arg in _MODEL_FLAGS:
+                if i + 1 < len(args) and _model_value(args[i + 1]):
+                    return True
+            else:
+                eq = arg.find('=')
+                if eq > 0 and arg[:eq] in _MODEL_FLAGS and _model_value(arg[eq + 1:]):
+                    return True
+        i += 1
+    return False
+
+
+def local_server_model_loadable(row):
+    """Whether a /v1/models row can be loaded: true without a status dict (single-model
+    llama-server, LM Studio, Ollama); by status value (loaded/loading/sleeping yes,
+    incomplete/downloading/download_failed/failed no); otherwise when status args name a model
+    or the source is a string other than "preset" (e.g. "models_dir")."""
+    status = row.get('status') if isinstance(row, dict) else None
+    if not isinstance(status, dict):
+        return True
+    value = status.get('value')
+    if isinstance(value, str) and value in _LIVE_STATES:
+        return True
+    if isinstance(value, str) and value in _MISSING_STATES:
+        return False
+    args = status.get('args')
+    if isinstance(args, list) and _names_model(args):
+        return True
+    source = row.get('source')
+    return isinstance(source, str) and source != '' and source != 'preset'
+
+
+def loadable_local_server_models(rows):
+    """The loadable dict rows of a model list, in their order."""
+    return [row for row in rows if isinstance(row, dict) and local_server_model_loadable(row)]
+
+
+def local_server_models_state(rows):
+    """'none' (no models listed), 'not_loadable' (only models that cannot load) or 'loadable'."""
+    seen = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if local_server_model_loadable(row):
+            return 'loadable'
+        seen = True
+    return 'not_loadable' if seen else 'none'
+
+
+_MAX_SERVER_ENV_BYTES = 65536
+
+
+def _expand_home(value, home):
+    for prefix in ('~', '${HOME}', '$HOME'):
+        if value == prefix or value.startswith(prefix + '/'):
+            return home + value[len(prefix):] if home else None
+    return value
+
+
+def llama_models_dir(config_home=None, env=None):
+    """LLAMA_ARG_MODELS_DIR from <config>/llama.cpp/server.env (as Maprisma Kit's llamaModelsDir
+    reads it), or None. Only read to show the folder or look for model files, never to download."""
+    env = os.environ if env is None else env
+    home = env.get('HOME') or ''
+    if config_home is None:
+        if not home:
+            return None
+        xdg = env.get('XDG_CONFIG_HOME') or ''
+        config_home = xdg if xdg.startswith('/') else home + '/.config'
+    path = Path(config_home) / 'llama.cpp' / 'server.env'
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_SERVER_ENV_BYTES:
+            return None
+        with open(path, 'rb') as f:
+            text = f.read(_MAX_SERVER_ENV_BYTES + 1).decode('utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
+    name = 'LLAMA_ARG_MODELS_DIR='
+    folder = None
+    for line in text.splitlines():
+        line = re.sub(r'^export\s+', '', line.strip())
+        if not line.startswith(name):
+            continue
+        value = line[len(name):]
+        expand = True
+        if value[:1] in ("'", '"'):
+            end = value.find(value[0], 1)
+            expand = value[0] == '"'
+            value = value[1:] if end < 0 else value[1:end]
+        else:
+            value = re.sub(r'\s+#.*$', '', value).strip()
+        folder = None if not value.strip() else (_expand_home(value, home) if expand else value)
+    return folder
+
+
+def home_short(path, env=None):
+    home = (os.environ if env is None else env).get('HOME') or ''
+    if not home or home == '/':
+        return path
+    return '~' + path[len(home):] if path == home or path.startswith(home + '/') else path
+
+
+def llama_no_models_message(running=True, env=None):
+    """"llama.cpp is running — no models in <folder> yet." (the GUIs translate it)."""
+    folder = llama_models_dir(env=env)
+    shown = home_short(folder, env) if folder else 'its model folder'
+    if running:
+        return f'llama.cpp is running — no models in {shown} yet.'
+    return f'llama.cpp has no models in {shown} yet.'
+
+
+def llama_models_on_disk(env=None, limit=2000):
+    """True when the configured llama.cpp models folder holds a GGUF file, False when it is
+    configured but holds none (or is missing), None when no folder is configured."""
+    folder = llama_models_dir(env=env)
+    if not folder:
+        return None
+    seen = 0
+    try:
+        for _root, _dirs, files in os.walk(folder, followlinks=True):
+            for name in files:
+                if name.lower().endswith('.gguf') and not name.lower().startswith('mmproj'):
+                    return True
+            seen += len(files) + 1
+            if seen > limit:
+                break
+    except OSError:
+        pass
+    return False
 
 
 def is_loopback_host(host):
@@ -663,6 +844,9 @@ class Provider:
         except Exception:
             pass
         if self.kind == 'llama.cpp':
+            # Installed is not enough: a router without a model file in its folder can load nothing.
+            if llama_models_on_disk() is False:
+                raise ValueError(llama_no_models_message(running=False))
             unit = 'llama-server.service'
             already_active = subprocess.run(['systemctl', '--user', 'is-active', '--quiet', unit], capture_output=True, timeout=5).returncode == 0
             if not already_active and self.on_owned:
@@ -706,7 +890,11 @@ class Provider:
             loaded = set(clean_model_ids([m.get('name') for m in running])) & set(ids)
         else:
             prefix = '' if self.url.endswith('/v1') else '/v1'
-            rows = rows_of(self.request(prefix + '/models'), 'data')
+            listed = rows_of(self.request(prefix + '/models'), 'data')
+            # A llama.cpp router also lists models.ini presets without a model file: never offered.
+            rows = loadable_local_server_models(listed)
+            if self.kind == 'llama.cpp' and local_server_models_state(listed) == 'not_loadable':
+                raise ValueError(llama_no_models_message())
             ids = clean_model_ids([m.get('id') for m in rows])
             known = set(ids)
             loaded = {m['id'] for m in rows if isinstance(m.get('id'), str) and m['id'] in known and (

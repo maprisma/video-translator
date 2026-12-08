@@ -11,6 +11,13 @@ from core import auto_bright, caption_colors, backdrop_for, next_text_color, DEF
 from core import Provider, capture_command, playback_outputs, microphone_inputs, clean_translation, save_json, DEFAULTS, suggest_model, read_theme, local_provider_choice
 
 
+def setUpModule():
+    # Never read the real llama.cpp models folder: provider tests must not depend on this PC.
+    patcher = patch('core.llama_models_on_disk', return_value=None)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class PlaybackTests(unittest.TestCase):
     def test_only_sink_monitors_are_discovered(self):
         sinks = [dict(name='speakers', description='Speakers', monitor_source='speakers.monitor'),

@@ -76,6 +76,14 @@ void main() {
       'nested setup text',
     );
     check(
+      tr('llama.cpp is running — no models in ~/Models yet.') == 'llama.cpp läuft – noch keine Modelle in ~/Models.',
+      'llama.cpp without models keeps the folder',
+    );
+    check(
+      tr('llama.cpp has no models in its model folder yet.') == 'llama.cpp hat noch keine Modelle in seinem Modellordner.',
+      'llama.cpp without models translates the fallback folder',
+    );
+    check(
       jsonDecode(file.readAsStringSync())['other'] == 42,
       'preserve settings',
     );

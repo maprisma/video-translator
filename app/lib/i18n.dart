@@ -113,5 +113,8 @@ bool _nested(String key, int index) =>
     key == '{0} and {1}' ||
     key == '{0} · worker stopped' ||
     key == 'Runtime setup failed: {0}' ||
+    // "its model folder" is translated; a folder path has no catalog entry and stays as it is.
+    key == 'llama.cpp is running — no models in {0} yet.' ||
+    key == 'llama.cpp has no models in {0} yet.' ||
     (key == '{0} is not installed or has no user service. {1}' && index == 1) ||
     (key == 'Enter the API key or bearer token for {0}.' && index == 0);
