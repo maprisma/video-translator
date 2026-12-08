@@ -10,6 +10,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import readiness
 from core import DEFAULTS
 
+def setUpModule():
+    # Never ask a real llama-server on :8080, systemd for llama-server.service or this PC's
+    # llama.cpp models folder: tests that need them patch them themselves.
+    import core
+    for patcher in (patch.object(core, 'llama_running_state', return_value=None),
+                    patch.object(core, 'llama_user_service', return_value=False),
+                    patch.object(core, 'llama_models_on_disk', return_value=None)):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 OUTPUTS = [dict(name='hdmi.monitor', label='HDMI'), dict(name='usb.monitor', label='USB speakers')]
 
 
@@ -23,7 +34,8 @@ class StepTests(unittest.TestCase):
                         patch.object(readiness, 'missing_packages', return_value=[]),
                         patch.object(readiness, 'default_device', return_value='usb.monitor'),
                         patch.object(readiness, 'local_available', return_value=True),
-                        patch.object(readiness, 'foreign_listener', return_value='')]
+                        patch.object(readiness, 'foreign_listener', return_value=''),
+                        patch.object(readiness, 'user_service', return_value=False)]
         for item in self.patches:
             item.start()
 
@@ -292,7 +304,9 @@ class ShortcutTests(unittest.TestCase):
     def test_popup_state_loads_with_a_padded_endpoint_in_the_file(self):
         import bridge, core, json, readiness
         with tempfile.TemporaryDirectory() as directory, patch.object(core, 'CONFIG', Path(directory)), \
-             patch.object(readiness, 'require_own_listener', side_effect=ConnectionError):
+             patch.object(readiness, 'require_own_listener', side_effect=ConnectionError), \
+             patch.object(readiness, 'user_service', return_value=False), \
+             patch.object(readiness, 'answers', return_value=False):
             Path(directory, 'settings.json').write_text(json.dumps(dict(provider='llama.cpp', endpoint='http://127.0.0.1:8080 ')))
             settings = core.load_settings()
             step = readiness.provider_step(settings, True)

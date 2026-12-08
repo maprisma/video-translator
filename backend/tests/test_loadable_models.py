@@ -285,6 +285,34 @@ class RunningStateTests(unittest.TestCase):
         self.assertEqual(llama_running_state(self.serve({'data': []})), 'none')
         self.assertIsNone(llama_running_state(self.serve({'status': 'ok'})))   # no model list
         self.assertIsNone(llama_running_state('https://example.com'))           # never remote
+        # padded address works; bad or zero ports are no server (never port 80, never an error)
+        self.assertEqual(llama_running_state(self.serve({'data': [found]}) + ' '), 'loadable')
+        self.assertIsNone(llama_running_state('http://127.0.0.1:99999'))
+        self.assertIsNone(llama_running_state('http://127.0.0.1:0'))
+
+    def test_no_proxy_and_no_redirect(self):
+        from core import llama_running_state
+        url = self.serve({'data': [router('models_dir', BASE + ['--model', '/m/a.gguf'])]})
+        # a proxy in the environment is never used for the loopback probe
+        with patch.dict(os.environ, http_proxy='http://127.0.0.1:9', HTTP_PROXY='http://127.0.0.1:9', no_proxy='', NO_PROXY=''):
+            self.assertEqual(llama_running_state(url), 'loadable')
+        # a redirect (to anywhere) is not followed
+        import http.server
+        import threading
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header('Location', url + '/v1/models')
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(('127.0.0.1', 0), Redirect)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.assertIsNone(llama_running_state(f'http://127.0.0.1:{server.server_port}'))
 
     def test_no_service_start_for_a_fresh_user(self):
         provider = Provider(DEFAULTS | dict(provider='llama.cpp', model=''))

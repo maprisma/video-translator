@@ -522,18 +522,27 @@ def llama_user_service():
 def llama_running_state(url='http://127.0.0.1:8080', timeout=1.0, limit=1024 * 1024):
     """The model state (local_server_models_state) of a llama.cpp server of this account that
     answers on loopback [url] now with an OpenAI model list; None when nothing (of ours) answers
-    with one. Only reads /v1/models; nothing is loaded or downloaded."""
+    with one. Only reads /v1/models, straight to loopback: no proxy from the environment, no
+    redirect followed. Nothing is loaded or downloaded."""
     import json
     import urllib.request
-    parsed = urlparse(str(url or '').strip())
-    if parsed.scheme != 'http' or not parsed.hostname or not is_loopback_host(parsed.hostname):
-        return None
-    port = parsed.port or 80
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None   # a 3xx is an error here, never followed
+
     try:
-        require_own_listener(port)
-        base = url.rstrip('/')
+        text = str(url or '').strip()
+        parsed = urlparse(text)
+        port = parsed.port   # ValueError for a port outside 0-65535
+        if parsed.scheme != 'http' or not parsed.hostname or not is_loopback_host(parsed.hostname) \
+                or port is not None and not 0 < port < 65536:
+            return None
+        require_own_listener(port or 80)
+        base = text.rstrip('/')
         path = '/models' if base.endswith('/v1') else '/v1/models'
-        with urllib.request.urlopen(base + path, timeout=timeout) as reply:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(base + path, timeout=timeout) as reply:
             data = json.loads(reply.read(limit + 1)[:limit])
     except (PermissionError, ConnectionError, OSError, ValueError):
         return None
