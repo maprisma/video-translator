@@ -314,6 +314,27 @@ class RunningStateTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.assertIsNone(llama_running_state(f'http://127.0.0.1:{server.server_port}'))
 
+    def test_non_http_listener_is_no_server(self):
+        """A plain TCP service on the port (no HTTP answer) is no llama.cpp, not a crash."""
+        import socket
+        import threading
+        from core import llama_running_state
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(4)
+        self.addCleanup(listener.close)
+
+        def banner():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.sendall(b'NOT_HTTP_BANNER\r\n')
+        threading.Thread(target=banner, daemon=True).start()
+        self.assertIsNone(llama_running_state(f'http://127.0.0.1:{listener.getsockname()[1]}'))
+
     def test_no_service_start_for_a_fresh_user(self):
         provider = Provider(DEFAULTS | dict(provider='llama.cpp', model=''))
         with patch.object(provider, 'request', side_effect=RuntimeError('offline')), \

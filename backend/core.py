@@ -1,6 +1,7 @@
 """Playback discovery, provider protocol and owned-resource lifecycle; no Qt imports."""
 import ipaddress
 import json
+import http.client
 import os
 from pathlib import Path
 import re
@@ -544,7 +545,7 @@ def llama_running_state(url='http://127.0.0.1:8080', timeout=1.0, limit=1024 * 1
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open(base + path, timeout=timeout) as reply:
             data = json.loads(reply.read(limit + 1)[:limit])
-    except (PermissionError, ConnectionError, OSError, ValueError):
+    except (PermissionError, ConnectionError, OSError, ValueError, http.client.HTTPException):
         return None
     if not isinstance(data, dict) or not isinstance(data.get('data'), list):
         return None
