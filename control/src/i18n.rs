@@ -23,7 +23,8 @@ pub fn system_language(env: &HashMap<String, String>) -> String {
         "en".into()
     }
 }
-fn settings_path() -> PathBuf {
+/// interface.json: the language, F12 and Corners settings the window and the applet share.
+pub fn settings_path() -> PathBuf {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)

@@ -249,6 +249,8 @@ struct Captions {
 enum Message {
     Poll,
     Polled(Option<Value>),
+    /// A background desktop-look refresh finished; the view and the next poll read it.
+    LookRefreshed,
     Sample,
     Sampled(Option<f64>),
     Resized(window::Id, Size),
@@ -559,8 +561,9 @@ impl cosmic::Application for Captions {
                 }
                 self.polling = true;
                 // The desktop's accent: COSMIC's theme, or (KDE, Hyprland) look.rs's palette,
-                // re-read at most every 5 s; its fonts every 30 s.
-                look::refresh();
+                // re-read at most every 5 s (its fonts every 30 s) on a background thread; a
+                // change reaches the backend with the next poll.
+                let refresh = look::refresh_task(|_changed| Message::LookRefreshed);
                 let accent = hex(look::theme().unwrap_or_else(theme::active).cosmic().accent_color().into());
                 let mut payload = json!({
                     "action": "overlay-state",
@@ -570,8 +573,11 @@ impl cosmic::Application for Captions {
                 if let Some(luminance) = self.luminance.take() {
                     payload["luminance"] = json!(luminance);
                 }
-                return Task::perform(poll(payload), |view| cosmic::Action::App(Message::Polled(view)));
+                let poll = Task::perform(poll(payload), |view| cosmic::Action::App(Message::Polled(view)));
+                return Task::batch([refresh, poll]);
             }
+            // The view reads the font itself; this message's redraw is all a change needs.
+            Message::LookRefreshed => {}
             Message::Polled(view) => {
                 self.polling = false;
                 return self.apply(view);
