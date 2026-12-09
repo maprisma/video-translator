@@ -71,7 +71,8 @@ void saveLook({bool? screenshotKey, String? corners, String? skin, File? file}) 
     if (corners == 'desktop') { settings.remove('corners'); } else { settings['corners'] = corners; }
   }
   if (skin != null) {
-    if (normalizeSkin(skin) == 'native') { settings.remove(skinKey); } else { settings[skinKey] = skin; }
+    final id = normalizeSkin(skin); // the applet reads the file too, strictly: store the id
+    if (id == 'native') { settings.remove(skinKey); } else { settings[skinKey] = id; }
   }
   target.parent.createSync(recursive: true);
   replaceFileAtomically(target, jsonEncode(settings));
