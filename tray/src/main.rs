@@ -1,18 +1,11 @@
 mod model;
-mod watcher;
+use maprisma_kit_tray::{Event, Kind, Look, MenuItem, Status, Tray};
 use maprisma_video_translator_control::*;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, mpsc};
-use zbus::{
-    Connection,
-    object_server::SignalEmitter,
-    zvariant::{OwnedObjectPath, OwnedValue, Value as Variant},
-};
+use std::time::Duration;
+use zbus::Connection;
 
-type Props = HashMap<String, OwnedValue>;
-type Layout = (i32, Props, Vec<OwnedValue>);
-type Pixmaps = Vec<(i32, i32, Vec<u8>)>;
+const BUS_NAME: &str = "com.maprisma.VideoTranslator.Tray";
 const ICON: &str = "io.github.ubruckhaus.CosmicMaprismaVideoTranslator-symbolic";
 /// The filled subtitles in the theme accent (ColorScheme-Highlight) while captions run.
 const ICON_ACTIVE: &str = "io.github.ubruckhaus.CosmicMaprismaVideoTranslator-active-symbolic";
@@ -24,306 +17,66 @@ fn icon_for(value: &Value) -> &'static str {
 }
 struct State {
     value: Value,
-    busy: bool,
-    revision: u32,
     language: String,
 }
-type Shared = Arc<Mutex<State>>;
-#[derive(Clone)]
-struct Menu {
-    state: Shared,
-    tx: mpsc::UnboundedSender<model::Action>,
+/// The app's menu (with its actions) as the shared tray shows it: a `selected` entry is the
+/// check box (id 12) or one of a group of choices (radio), as the old tray sent them.
+fn menu_of(item: &model::Item) -> MenuItem {
+    let kind = match item.selected {
+        Some(on) if item.id == 12 => Kind::Check(on),
+        Some(on) => Kind::Radio(on),
+        None => Kind::Normal,
+    };
+    MenuItem::item(item.id, item.label.clone())
+        .enabled(item.enabled)
+        .kind(kind)
+        .children(item.children.iter().map(menu_of).collect())
 }
-fn owned<T: Into<Variant<'static>>>(value: T) -> OwnedValue {
-    OwnedValue::try_from(value.into()).unwrap()
-}
-fn properties(item: &model::Item, names: &[String]) -> Props {
-    let mut props = Props::new();
-    props.insert("label".into(), owned(item.label.clone()));
-    props.insert("enabled".into(), owned(item.enabled));
-    props.insert("visible".into(), owned(true));
-    if !item.children.is_empty() {
-        props.insert("children-display".into(), owned("submenu"));
-    }
-    if let Some(selected) = item.selected {
-        props.insert(
-            "toggle-type".into(),
-            owned(if item.id == 12 { "checkmark" } else { "radio" }),
-        );
-        props.insert("toggle-state".into(), owned(i32::from(selected)));
-    }
-    if !names.is_empty() {
-        props.retain(|key, _| names.contains(key));
-    }
-    props
-}
-fn layout(item: &model::Item, depth: i32, names: &[String]) -> Layout {
-    (
-        item.id,
-        properties(item, names),
-        if depth == 0 {
-            vec![]
-        } else {
-            item.children
-                .iter()
-                .map(|c| {
-                    OwnedValue::try_from(Variant::new(layout(
-                        c,
-                        if depth < 0 { -1 } else { depth - 1 },
-                        names,
-                    )))
-                    .unwrap()
-                })
-                .collect()
-        },
-    )
-}
-impl Menu {
-    async fn dispatch(&self, id: i32, event: &str) -> bool {
-        let s = self.state.lock().await;
-        let menu = model::menu(&s.value, s.busy);
-        let Some(item) = menu.find(id) else {
-            return false;
-        };
-        if event == "opened" && id == 0 {
-            REFRESH.notify_one();
-        }
-        if event == "closed" && id == 0 {
-            let _ = self.tx.send(model::Action {
-                requests: vec![json!({"action":"release"})],
-                window: false,
-                toggle: false,
-            });
-        }
-        if event == "clicked" {
-            if let Some(action) = menu.activate(item.id) {
-                let _ = self.tx.send(action);
-            }
-        }
-        true
+/// Everything the tray shows: while captions run `NeedsAttention` with the green icon.
+fn look_of(value: &Value, busy: bool) -> Look {
+    Look {
+        id: "maprisma-video-translator".into(),
+        title: tr("Maprisma Video Translator"),
+        status: if flag(value, "running") { Status::NeedsAttention } else { Status::Active },
+        icon_name: icon_for(value).into(),
+        attention_icon_name: ICON_ACTIVE.into(),
+        tooltip_icon: ICON.into(),
+        tooltip_title: tr("Maprisma Video Translator"),
+        tooltip_body: model::tooltip(value),
+        menu: menu_of(&model::menu(value, busy)),
+        ..Default::default()
     }
 }
-#[zbus::interface(name = "com.canonical.dbusmenu")]
-impl Menu {
-    #[zbus(property)]
-    fn version(&self) -> u32 {
-        3
+/// What a click, a menu entry or the menu closing does (the menu opening refreshes instead).
+fn action_of(event: Event, value: &Value) -> Option<model::Action> {
+    match event {
+        Event::Activate { .. } => Some(model::Action { requests: vec![], window: true, toggle: true }),
+        Event::SecondaryActivate { .. } => Some(model::secondary_action(value)),
+        Event::Menu(id) => model::menu(value, false).activate(id),
+        Event::MenuClosed(0) => Some(model::Action {
+            requests: vec![json!({"action":"release"})],
+            window: false,
+            toggle: false,
+        }),
+        _ => None,
     }
-    #[zbus(property)]
-    fn text_direction(&self) -> &str {
-        "ltr"
-    }
-    #[zbus(property)]
-    fn status(&self) -> &str {
-        "normal"
-    }
-    #[zbus(property)]
-    fn icon_theme_path(&self) -> Vec<String> {
-        vec![]
-    }
-    async fn get_layout(
-        &self,
-        parent_id: i32,
-        recursion_depth: i32,
-        property_names: Vec<String>,
-    ) -> zbus::fdo::Result<(u32, Layout)> {
-        let s = self.state.lock().await;
-        let menu = model::menu(&s.value, s.busy);
-        let item = menu
-            .find(parent_id)
-            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("Unknown menu ID".into()))?;
-        Ok((s.revision, layout(item, recursion_depth, &property_names)))
-    }
-    async fn get_group_properties(
-        &self,
-        ids: Vec<i32>,
-        property_names: Vec<String>,
-    ) -> Vec<(i32, Props)> {
-        let s = self.state.lock().await;
-        let menu = model::menu(&s.value, s.busy);
-        ids.iter()
-            .filter_map(|id| {
-                menu.find(*id)
-                    .map(|i| (*id, properties(i, &property_names)))
-            })
-            .collect()
-    }
-    async fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
-        let s = self.state.lock().await;
-        let menu = model::menu(&s.value, s.busy);
-        menu.find(id)
-            .and_then(|i| properties(i, &[]).remove(&name))
-            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("Unknown menu property".into()))
-    }
-    async fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
-        self.dispatch(id, &event_id).await;
-    }
-    async fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
-        let mut errors = vec![];
-        for (id, event, _, _) in events {
-            if !self.dispatch(id, &event).await {
-                errors.push(id);
-            }
-        }
-        errors
-    }
-    async fn about_to_show(&self, _id: i32) -> bool {
-        // The menu opens: its entries from the full state (LayoutUpdated follows when it differs).
-        REFRESH.notify_one();
-        false
-    }
-    async fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
-        REFRESH.notify_one();
-        let s = self.state.lock().await;
-        let menu = model::menu(&s.value, s.busy);
-        (
-            vec![],
-            ids.into_iter()
-                .filter(|id| menu.find(*id).is_none())
-                .collect(),
-        )
-    }
-    #[zbus(signal)]
-    async fn layout_updated(
-        emitter: &SignalEmitter<'_>,
-        revision: u32,
-        parent: i32,
-    ) -> zbus::Result<()>;
 }
-struct Tray {
-    state: Shared,
-    tx: mpsc::UnboundedSender<model::Action>,
-}
-#[zbus::interface(name = "org.kde.StatusNotifierItem")]
-impl Tray {
-    #[zbus(property)]
-    fn category(&self) -> &str {
-        "ApplicationStatus"
-    }
-    #[zbus(property)]
-    fn id(&self) -> &str {
-        "maprisma-video-translator"
-    }
-    #[zbus(property)]
-    fn title(&self) -> String {
-        tr("Maprisma Video Translator")
-    }
-    #[zbus(property)]
-    async fn status(&self) -> &str {
-        if flag(&self.state.lock().await.value, "running") {
-            "NeedsAttention"
-        } else {
-            "Active"
-        }
-    }
-    #[zbus(property)]
-    fn window_id(&self) -> u32 {
-        0
-    }
-    #[zbus(property)]
-    async fn icon_name(&self) -> &str {
-        icon_for(&self.state.lock().await.value)
-    }
-    #[zbus(property)]
-    fn icon_pixmap(&self) -> Pixmaps {
-        vec![]
-    }
-    #[zbus(property)]
-    fn overlay_icon_name(&self) -> &str {
-        ""
-    }
-    #[zbus(property)]
-    fn overlay_icon_pixmap(&self) -> Pixmaps {
-        vec![]
-    }
-    #[zbus(property)]
-    fn attention_icon_name(&self) -> &str {
-        ICON_ACTIVE
-    }
-    #[zbus(property)]
-    fn attention_icon_pixmap(&self) -> Pixmaps {
-        vec![]
-    }
-    #[zbus(property)]
-    fn attention_movie_name(&self) -> &str {
-        ""
-    }
-    #[zbus(property)]
-    async fn tool_tip(&self) -> (String, Pixmaps, String, String) {
-        (
-            ICON.into(),
-            vec![],
-            tr("Maprisma Video Translator"),
-            model::tooltip(&self.state.lock().await.value),
-        )
-    }
-    #[zbus(property)]
-    fn item_is_menu(&self) -> bool {
-        false
-    }
-    #[zbus(property)]
-    fn menu(&self) -> OwnedObjectPath {
-        OwnedObjectPath::try_from("/MenuBar").unwrap()
-    }
-    fn activate(&self, _x: i32, _y: i32) {
-        let _ = self.tx.send(model::Action {
-            requests: vec![],
-            window: true,
-            toggle: true,
-        });
-    }
-    async fn secondary_activate(&self, _x: i32, _y: i32) {
-        let action = model::secondary_action(&self.state.lock().await.value);
-        let _ = self.tx.send(action);
-    }
-    fn context_menu(&self, _x: i32, _y: i32) {} // The host displays the exported Menu.
-    fn scroll(&self, _delta: i32, _orientation: String) {}
-    #[zbus(signal)]
-    async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
-    #[zbus(signal)]
-    async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-    #[zbus(signal)]
-    async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
-}
-async fn publish(
-    connection: &Connection,
-    state: &Shared,
-    value: Value,
-    busy: bool,
-) -> zbus::Result<()> {
-    let mut s = state.lock().await;
-    let before = model::menu(&s.value, s.busy);
-    let before_tip = model::tooltip(&s.value);
-    let old_status = flag(&s.value, "running");
+async fn publish(tray: &Tray, s: &mut State, value: Value, busy: bool) -> zbus::Result<()> {
     s.value = value;
-    s.busy = busy;
-    let language = i18n::language();
-    let changed = s.language != language
-        || before != model::menu(&s.value, s.busy)
-        || before_tip != model::tooltip(&s.value);
-    s.language = language;
-    if changed {
-        s.revision = s.revision.wrapping_add(1);
-    }
-    let revision = s.revision;
-    let running = flag(&s.value, "running");
-    drop(s);
-    if changed {
-        Menu::layout_updated(&SignalEmitter::new(connection, "/MenuBar")?, revision, 0).await?;
-        Tray::new_tool_tip(&SignalEmitter::new(connection, "/StatusNotifierItem")?).await?;
-    }
-    if running != old_status {
-        Tray::new_icon(&SignalEmitter::new(connection, "/StatusNotifierItem")?).await?;
-        Tray::new_status(
-            &SignalEmitter::new(connection, "/StatusNotifierItem")?,
-            if running { "NeedsAttention" } else { "Active" },
-        )
-        .await?;
-    }
-    Ok(())
+    s.language = i18n::language();
+    let look = look_of(&s.value, busy);
+    tray.update(|l| *l = look).await
 }
-/// Ask for the full state now (the menu opens).
-static REFRESH: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// After a [Event::MenuOpened]: the openings queued right behind it are the same one (one
+/// refresh for a burst). Returns the first other queued event.
+fn after_opened(mut next: impl FnMut() -> Option<Event>) -> Option<Event> {
+    loop {
+        match next()? {
+            Event::MenuOpened(_) => continue,
+            other => return Some(other),
+        }
+    }
+}
 /// The window's GApplication id: it owns this name on the session bus while it runs.
 const WINDOW_NAME: &str = "com.maprisma.VideoTranslator";
 /// The window runs (shown or hidden), told by the bus (NameOwnerChanged), not polled.
@@ -413,44 +166,18 @@ fn start(program: std::path::PathBuf, args: &[&str]) {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let state = Arc::new(Mutex::new(State {
-        value: Value::Null,
-        busy: false,
-        revision: 1,
-            language: i18n::language(),
-    }));
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let connection = zbus::connection::Builder::session()?
-        .serve_at(
-            "/StatusNotifierItem",
-            Tray {
-                state: state.clone(),
-                tx: tx.clone(),
-            },
-        )?
-        .serve_at(
-            "/MenuBar",
-            Menu {
-                state: state.clone(),
-                tx,
-            },
-        )?
-        .build()
-        .await?;
-    // One tray per session: a second one ends here (zbus would otherwise
-    // queue the name request and keep running, with a second caption helper).
-    if connection.request_name_with_flags("com.maprisma.VideoTranslator.Tray", zbus::fdo::RequestNameFlags::DoNotQueue.into()).await.is_err() {
+    let mut state = State { value: Value::Null, language: i18n::language() };
+    // One tray per session: a second one ends here (with no second caption helper). Registered
+    // now and whenever a StatusNotifierWatcher (re)appears (Plasma or the shell restarted).
+    let Some((tray, mut events)) = maprisma_kit_tray::start(BUS_NAME, look_of(&state.value, false)).await? else {
         return Ok(());
-    }
+    };
     let _captions = tokio::spawn(run_captions());
-    // Registered now and whenever a StatusNotifierWatcher (re)appears (Plasma or the shell
-    // restarted): the bus signals it, nothing is polled.
-    tokio::spawn(watcher::keep_registered(connection.clone(), "com.maprisma.VideoTranslator.Tray".into()));
     // Every 1.5 s. While no controller runs and no setup does, nothing is started: the
     // controller's socket is looked at (as the applet does while its popup is closed) and the
     // files the offline state comes from are stat'ed; the full state is asked again when one of
     // them changed, the controller came or went, or the menu opens.
-    tokio::spawn(follow_window(connection.clone()));
+    tokio::spawn(follow_window(tray.connection().clone()));
     let files = idle_files(std::env::var_os("XDG_CONFIG_HOME"), runtime_dir().ok());
     let mut last_idle: Option<Idle> = None;
     let mut poll = tokio::time::interval(Duration::from_millis(1500));
@@ -458,36 +185,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             _=poll.tick()=> {
                 let now = idle_now(brief().await.is_some(), WINDOW_OPEN.load(std::sync::atomic::Ordering::Relaxed), &files);
-                let current = state.lock().await.value.clone();
+                let current = state.value.clone();
                 if needs_full(&current, &now, last_idle.as_ref()) {
                     let value=request(json!({"action":"state"})).await;
                     if value.get("settings").is_some() {
                         last_idle = Some(now);
-                        publish(&connection,&state,value,false).await?;
+                        publish(&tray,&mut state,value,false).await?;
                     }
-                } else if state.lock().await.language != i18n::language() {
+                } else if state.language != i18n::language() {
                     // The interface language changed: the labels again, from the same state.
-                    publish(&connection,&state,current,false).await?;
+                    publish(&tray,&mut state,current,false).await?;
                 }
             }
-            _ = REFRESH.notified() => {
-                let value=request(json!({"action":"state"})).await;
-                if value.get("settings").is_some() {publish(&connection,&state,value,false).await?;}
-                // whatever it showed: the next poll asks again
-                last_idle = None;
-            }
-            Some(action)=rx.recv()=> {
-                let value=state.lock().await.value.clone(); publish(&connection,&state,value,true).await?;
+            Some(event)=events.recv()=> {
+                let mut event = Some(event);
+                if let Some(Event::MenuOpened(_)) = event {
+                    // The menu opens: its entries from the full state (LayoutUpdated follows
+                    // when it differs), once for openings queued together.
+                    event = after_opened(|| events.try_recv().ok());
+                    let value=request(json!({"action":"state"})).await;
+                    if value.get("settings").is_some() {publish(&tray,&mut state,value,false).await?;}
+                    // whatever it showed: the next poll asks again
+                    last_idle = None;
+                }
+                let Some(action) = event.and_then(|event| action_of(event, &state.value)) else { continue };
+                let value=state.value.clone(); publish(&tray,&mut state,value,true).await?;
                 for payload in action.requests {
                     let value=request(payload).await;
                     if let Some(error)=value["error"].as_str() {eprintln!("{error}");}
-                    else if value.get("settings").is_some() {publish(&connection,&state,value,true).await?;}
+                    else if value.get("settings").is_some() {publish(&tray,&mut state,value,true).await?;}
                 }
                 if action.window {
                     let app = sibling("maprisma-video-translator");
                     if action.toggle {start(app, &["--toggle"]);} else {start(app, &[]);}
                 }
-                let value=state.lock().await.value.clone(); publish(&connection,&state,value,false).await?;
+                let value=state.value.clone(); publish(&tray,&mut state,value,false).await?;
                 // an action changes things: the next poll asks again
                 last_idle = None;
             }
@@ -500,18 +232,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dbus_layout_signature_and_depth() {
-        let menu = model::menu(&json!({"settings":{},"steps":[]}), false);
-        let tree = layout(&menu, -1, &[]);
-        assert_eq!(Variant::new(tree).value_signature().to_string(), "(ia{sv}av)");
-        assert!(layout(&menu, 0, &[]).2.is_empty());
-        assert!(!layout(&menu, 1, &[]).2.is_empty());
-        // The menu has no check items now; the property code still supports them.
-        let mut check = menu.find(2).unwrap().clone();
+    fn the_shared_menu_mirrors_the_apps() {
+        let state = json!({"settings":{},"steps":[{"id":"runtime","ok":true}]});
+        let ours = model::menu(&state, false);
+        let shown = look_of(&state, false).menu;
+        assert_eq!((shown.id, shown.children.len()), (0, ours.children.len()));
+        for (a, b) in shown.children.iter().zip(&ours.children) {
+            assert_eq!((a.id, a.label.as_str(), a.enabled, &a.kind), (b.id, b.label.as_str(), b.enabled, &Kind::Normal));
+        }
+        // Busy: the controls are greyed out in the shared menu too.
+        assert!(!look_of(&state, true).menu.find(2).unwrap().enabled);
+        // The menu has no check items now; a selected entry keeps the old toggle type.
+        let mut check = ours.find(2).unwrap().clone();
         check.selected = Some(true);
-        let filtered = properties(&check, &["toggle-state".into()]);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(i32::try_from(filtered["toggle-state"].try_clone().unwrap()).unwrap(), 1);
+        assert_eq!(menu_of(&check).kind, Kind::Radio(true));
+        check.id = 12;
+        check.selected = Some(false);
+        assert_eq!(menu_of(&check).kind, Kind::Check(false));
+    }
+
+    #[test]
+    fn the_look_follows_the_captions() {
+        let idle = look_of(&Value::Null, false);
+        assert_eq!((idle.id.as_str(), idle.status, idle.icon_name.as_str()), ("maprisma-video-translator", Status::Active, ICON_OFF));
+        assert_eq!((idle.attention_icon_name.as_str(), idle.tooltip_icon.as_str()), (ICON_ACTIVE, ICON));
+        assert_eq!((idle.title.clone(), idle.tooltip_title.clone()), (tr("Maprisma Video Translator"), tr("Maprisma Video Translator")));
+        assert_eq!(idle.tooltip_body, model::tooltip(&Value::Null));
+        let running = look_of(&json!({"running":true}), false);
+        assert_eq!((running.status, running.icon_name.as_str()), (Status::NeedsAttention, ICON_ACTIVE));
     }
 
     #[test]
@@ -571,58 +319,36 @@ mod tests {
         assert_eq!(icon_for(&Value::Null), ICON_OFF);
     }
 
-    #[tokio::test]
-    async fn left_click_toggles_the_window_middle_click_captions() {
-        let state = Arc::new(Mutex::new(State { value: Value::Null, busy: false, revision: 1, language: i18n::language() }));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let tray = Tray { state: state.clone(), tx };
-        tray.activate(0, 0);
-        assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: true });
+    #[test]
+    fn left_click_toggles_the_window_middle_click_captions() {
+        assert_eq!(action_of(Event::Activate { x: 0, y: 0 }, &Value::Null), Some(model::Action { requests: vec![], window: true, toggle: true }));
         // Before state/destination is loaded, middle click opens the window instead of starting blind.
-        tray.secondary_activate(0, 0).await;
-        assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: false });
-        // Even after background polling loads a ready state, middle click opens the window so the
-        // destination note is shown before starting.
-        state.lock().await.value = json!({
-            "settings": {"provider": "Ollama"},
-            "steps": [{"id": "runtime", "ok": true}],
-            "destination": {
-                "provider": "Ollama",
-                "host": "127.0.0.1",
-                "address": "127.0.0.1:11434",
-                "loopback": true,
-                "encrypted": false,
-                "problem": ""
-            }
-        });
-        tray.secondary_activate(0, 0).await;
-        assert_eq!(rx.try_recv().unwrap(), model::Action { requests: vec![], window: true, toggle: false });
+        assert_eq!(action_of(Event::SecondaryActivate { x: 0, y: 0 }, &Value::Null), Some(model::Action { requests: vec![], window: true, toggle: false }));
         // While running, middle click stops captions.
-        state.lock().await.value["running"] = json!(true);
-        tray.secondary_activate(0, 0).await;
-        assert_eq!(rx.try_recv().unwrap().requests, vec![json!({"action":"stop"})]);
+        let stop = action_of(Event::SecondaryActivate { x: 0, y: 0 }, &json!({"settings":{},"running":true})).unwrap();
+        assert_eq!(stop.requests, vec![json!({"action":"stop"})]);
+        assert_eq!(action_of(Event::Scroll { delta: 1, orientation: "vertical".into() }, &Value::Null), None);
     }
 
-    #[tokio::test]
-    async fn events_and_event_groups_without_bus() {
-        let state = Arc::new(Mutex::new(State {
-            value: json!({"settings":{},"steps":[{"id":"runtime","ok":true}]}),
-            busy: false, revision: 1,
-            language: i18n::language(),
-        }));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let menu = Menu { state, tx };
-        menu.event(2, "clicked".into(), owned(0i32), 0).await;
-        assert_eq!(rx.try_recv().unwrap().requests, vec![json!({"action":"start"})]);
-        let errors = menu.event_group(vec![
-            (15,"clicked".into(),owned(0i32),0),
-            (-1,"clicked".into(),owned(0i32),0),
-            (3,"clicked".into(),owned(0i32),0), // disabled
-        ]).await;
-        assert_eq!(errors, vec![-1]);
-        assert!(rx.try_recv().unwrap().window);
-        assert!(rx.try_recv().is_err());
-        menu.event(0,"closed".into(),owned(0i32),0).await;
-        assert_eq!(rx.try_recv().unwrap().requests,vec![json!({"action":"release"})]);
+    #[test]
+    fn menu_entries_and_the_menu_closing() {
+        let state = json!({"settings":{},"steps":[{"id":"runtime","ok":true}]});
+        assert_eq!(action_of(Event::Menu(2), &state).unwrap().requests, vec![json!({"action":"start"})]);
+        assert!(action_of(Event::Menu(15), &state).unwrap().window);
+        assert_eq!(action_of(Event::Menu(3), &state), None, "disabled");
+        assert_eq!(action_of(Event::Menu(-1), &state), None);
+        assert_eq!(action_of(Event::MenuClosed(0), &state).unwrap().requests, vec![json!({"action":"release"})]);
+        assert_eq!(action_of(Event::MenuClosed(4), &state), None, "only the menu itself");
+        // The menu opening refreshes in the loop, it is no action.
+        assert_eq!(action_of(Event::MenuOpened(0), &state), None);
+    }
+
+    #[test]
+    fn openings_queued_together_refresh_once() {
+        let mut queue = vec![Event::MenuOpened(0), Event::MenuOpened(0), Event::Menu(2), Event::MenuOpened(0)].into_iter();
+        // The burst is skipped up to the click, which still runs; the later opening stays queued.
+        assert_eq!(after_opened(|| queue.next()), Some(Event::Menu(2)));
+        assert_eq!(queue.next(), Some(Event::MenuOpened(0)));
+        assert_eq!(after_opened(|| None), None);
     }
 }
