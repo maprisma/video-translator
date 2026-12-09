@@ -109,7 +109,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
       WidgetsBinding.instance.addObserver(this);
       _lookTimer = Timer.periodic(DesktopLookWatcher.filesEvery, (_) => _reloadLook());
       _windowStyle = WindowStyleWatcher();
-      _windowPlace = WindowPlaceKeeper(saved: appWindow.readPlace(), save: appWindow.savePlace)..start();
+      _windowPlace = WindowPlaceKeeper(saved: appWindow.readPlace(), save: (x, y) async => appWindow.savePlace(x, y))..start();
     }
   }
 
@@ -125,7 +125,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _windowPlace?.lifecycle(state);
+    _windowPlace?.lifecycle(placeLifecycle(state));
     if (state == AppLifecycleState.resumed) _reloadLook();
   }
 
