@@ -7,7 +7,7 @@ license = "MIT"
 maprisma-video-translator-control = { path = "../control" }
 serde_json = "1"
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time", "process"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "process"] }
 futures-util = { version = "0.3", default-features = false }
 # DEV ONLY until kit v0.4.0 is tagged: becomes git + tag = "v0.4.0" at release.
 # No AppWindow here (the window toggles itself with --toggle): without "present".
