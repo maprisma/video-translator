@@ -17,7 +17,6 @@ fn icon_for(value: &Value) -> &'static str {
 }
 struct State {
     value: Value,
-    busy: bool,
     language: String,
 }
 /// The app's menu (with its actions) as the shared tray shows it: a `selected` entry is the
@@ -64,13 +63,20 @@ fn action_of(event: Event, value: &Value) -> Option<model::Action> {
 }
 async fn publish(tray: &Tray, s: &mut State, value: Value, busy: bool) -> zbus::Result<()> {
     s.value = value;
-    s.busy = busy;
     s.language = i18n::language();
-    let look = look_of(&s.value, s.busy);
+    let look = look_of(&s.value, busy);
     tray.update(|l| *l = look).await
 }
-/// Ask for the full state now (the menu opens).
-static REFRESH: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// After a [Event::MenuOpened]: the openings queued right behind it are the same one (one
+/// refresh for a burst). Returns the first other queued event.
+fn after_opened(mut next: impl FnMut() -> Option<Event>) -> Option<Event> {
+    loop {
+        match next()? {
+            Event::MenuOpened(_) => continue,
+            other => return Some(other),
+        }
+    }
+}
 /// The window's GApplication id: it owns this name on the session bus while it runs.
 const WINDOW_NAME: &str = "com.maprisma.VideoTranslator";
 /// The window runs (shown or hidden), told by the bus (NameOwnerChanged), not polled.
@@ -160,10 +166,10 @@ fn start(program: std::path::PathBuf, args: &[&str]) {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut state = State { value: Value::Null, busy: false, language: i18n::language() };
+    let mut state = State { value: Value::Null, language: i18n::language() };
     // One tray per session: a second one ends here (with no second caption helper). Registered
     // now and whenever a StatusNotifierWatcher (re)appears (Plasma or the shell restarted).
-    let Some((tray, mut events)) = maprisma_kit_tray::start(BUS_NAME, look_of(&state.value, state.busy)).await? else {
+    let Some((tray, mut events)) = maprisma_kit_tray::start(BUS_NAME, look_of(&state.value, false)).await? else {
         return Ok(());
     };
     let _captions = tokio::spawn(run_captions());
@@ -191,19 +197,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     publish(&tray,&mut state,current,false).await?;
                 }
             }
-            _ = REFRESH.notified() => {
-                let value=request(json!({"action":"state"})).await;
-                if value.get("settings").is_some() {publish(&tray,&mut state,value,false).await?;}
-                // whatever it showed: the next poll asks again
-                last_idle = None;
-            }
             Some(event)=events.recv()=> {
-                // The menu opens: its entries from the full state (LayoutUpdated follows when it differs).
-                if let Event::MenuOpened(_) = event {
-                    REFRESH.notify_one();
-                    continue;
+                let mut event = Some(event);
+                if let Some(Event::MenuOpened(_)) = event {
+                    // The menu opens: its entries from the full state (LayoutUpdated follows
+                    // when it differs), once for openings queued together.
+                    event = after_opened(|| events.try_recv().ok());
+                    let value=request(json!({"action":"state"})).await;
+                    if value.get("settings").is_some() {publish(&tray,&mut state,value,false).await?;}
+                    // whatever it showed: the next poll asks again
+                    last_idle = None;
                 }
-                let Some(action) = action_of(event, &state.value) else { continue };
+                let Some(action) = event.and_then(|event| action_of(event, &state.value)) else { continue };
                 let value=state.value.clone(); publish(&tray,&mut state,value,true).await?;
                 for payload in action.requests {
                     let value=request(payload).await;
@@ -336,5 +341,14 @@ mod tests {
         assert_eq!(action_of(Event::MenuClosed(4), &state), None, "only the menu itself");
         // The menu opening refreshes in the loop, it is no action.
         assert_eq!(action_of(Event::MenuOpened(0), &state), None);
+    }
+
+    #[test]
+    fn openings_queued_together_refresh_once() {
+        let mut queue = vec![Event::MenuOpened(0), Event::MenuOpened(0), Event::Menu(2), Event::MenuOpened(0)].into_iter();
+        // The burst is skipped up to the click, which still runs; the later opening stays queued.
+        assert_eq!(after_opened(|| queue.next()), Some(Event::Menu(2)));
+        assert_eq!(queue.next(), Some(Event::MenuOpened(0)));
+        assert_eq!(after_opened(|| None), None);
     }
 }
