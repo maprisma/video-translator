@@ -56,8 +56,11 @@ python3 backend/desktop-exec.py data/io.github.ubruckhaus.CosmicMaprismaVideoTra
   > "$data/applications/io.github.ubruckhaus.CosmicMaprismaVideoTranslator.desktop"
 autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 mkdir -p "$autostart"
+# A tray the user hid (Maprisma Settings › Bar adds Hidden=true) stays hidden.
+hidden=0; grep -qsx Hidden=true "$autostart/com.maprisma.VideoTranslator.Tray.desktop" && hidden=1
 python3 backend/desktop-exec.py data/com.maprisma.VideoTranslator.Tray.desktop "$bin/maprisma-video-translator-tray" \
   > "$autostart/com.maprisma.VideoTranslator.Tray.desktop"
+if (( hidden )); then echo Hidden=true >> "$autostart/com.maprisma.VideoTranslator.Tray.desktop"; fi
 # An existing video-trans command follows the newly installed backend.
 if [[ -f $bin/video-trans ]] && grep -qxF '# Managed by ubruckhaus.video-trans' "$bin/video-trans"; then
   bash "$data/maprisma-video-translator/backend/install-shortcuts.sh" >/dev/null
