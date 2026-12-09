@@ -24,12 +24,10 @@ use cosmic::widget::{
 };
 use cosmic::{Element, theme};
 use serde_json::{Value, json};
-use maprisma_kit::{corners, look, update, update_ui};
+use maprisma_kit::{corners, look, skin, update, update_ui};
 use maprisma_video_translator_control::*;
-mod skin;
 mod shot;
 use shot::{Shot, ShotMsg};
-use skin::{skin_label, skin_style, SKINS, SKIN_KEY};
 
 const APP_ID: &str = "io.github.ubruckhaus.CosmicMaprismaVideoTranslator";
 const ICON: &str = "io.github.ubruckhaus.CosmicMaprismaVideoTranslator-symbolic";
@@ -100,41 +98,18 @@ fn dim_text(theme: &cosmic::Theme) -> iced_text::Style {
 /// The line under the panel icon while translating: the theme accent, as the icon.
 // The running subtitles: the theme accent, as Hue's lit bulb and the tray's -active-symbolic icon.
 fn lit_svg(skin: &str) -> theme::Svg {
-    let accent = skin_style(skin).map(|st| st.accent);
+    let accent = skin::style(skin).map(|st| st.accent);
     theme::Svg::custom(move |theme: &cosmic::Theme| iced_svg::Style {
         color: Some(accent.unwrap_or_else(|| theme.cosmic().accent_color().into()))
     })
 }
 
 fn running_line(radius: f32, skin: &str) -> theme::Container<'static> {
-    let accent = skin_style(skin).map(|st| st.accent);
+    let accent = skin::style(skin).map(|st| st.accent);
     theme::Container::custom(move |theme| iced_container::Style {
         background: Some(Background::Color(accent.unwrap_or_else(|| theme.cosmic().accent_color().into()))),
         border: Border { radius: radius.into(), ..Default::default() },
         ..Default::default()
-    })
-}
-
-fn active_theme(skin: &str, corners_choice: &str) -> Option<cosmic::Theme> {
-    if let Some(st) = skin_style(skin) {
-        Some(look::theme_from(&st.palette(), Some(corners::radius(corners_choice, corners::desktop_radius()))))
-    } else {
-        corners::theme(corners_choice)
-    }
-}
-
-fn with_alpha(mut color: Color, alpha: f32) -> Color { color.a = alpha; color }
-
-fn skin_card(skin: &str) -> theme::Container<'static> {
-    let style = skin_style(skin);
-    theme::Container::custom(move |theme| {
-        let base = Color::from(theme.cosmic().on_bg_color());
-        let (background, border, width) = match style {
-            Some(st) => (with_alpha(st.bg_tint, 0.28), with_alpha(st.border_tint, 0.48), st.border_width),
-            None => (with_alpha(base, 0.05), with_alpha(base, 0.1), 1.0),
-        };
-        iced_container::Style { background: Some(Background::Color(background)),
-            border: Border { radius: corners::now().radius.into(), color: border, width }, ..Default::default() }
     })
 }
 
@@ -501,12 +476,12 @@ impl Translator {
             }
         }
 
-        page = page.push(row_of(tr("App skin"), choice(skin_label(&self.skin), Section::Skin)));
+        page = page.push(row_of(tr("App skin"), choice(skin::label(&self.skin, tr), Section::Skin)));
         if self.expanded == Some(Section::Skin) {
-            for skin in SKINS {
-                let name = skin_label(skin);
+            for skin in skin::SKINS {
+                let name = skin::label(skin, tr);
                 let label = if self.skin == skin { format!("✓ {name}") } else { name };
-                let entry: Element<Message> = if let Some(st) = skin_style(skin) {
+                let entry: Element<Message> = if let Some(st) = skin::style(skin) {
                     let dot = container(space::horizontal())
                         .width(Length::Fixed(10.0)).height(Length::Fixed(10.0))
                         .class(theme::Container::custom(move |_| iced_container::Style {
@@ -580,7 +555,7 @@ impl Translator {
             let (screenshot_key, corners, skin) = i18n::look_settings();
             self.screenshot_key = screenshot_key;
             self.corners = corners::normalize(&corners).to_string();
-            self.skin = skin::normalize_skin(&skin).to_string();
+            self.skin = skin::normalize(&skin).to_string();
             corners::set_current(&self.corners);
         }
         // The desktop's colours and corners (Maprisma Theme can change them any time); the
@@ -784,7 +759,7 @@ impl cosmic::Application for Translator {
             }
             Message::Skin(choice) => {
                 self.expanded = None;
-                self.save_interface(SKIN_KEY, json!(skin::normalize_skin(&choice)));
+                self.save_interface(skin::KEY, json!(skin::normalize(&choice)));
                 return self.read_look();
             }
             Message::SetShotKey(on) => {
@@ -992,12 +967,12 @@ impl cosmic::Application for Translator {
             Some(card) => column![card, page].width(Length::Fixed(POPUP_WIDTH)).into(),
             None => page,
         };
-        let content: Element<Message> = if skin_style(&self.skin).is_some() {
-            container(content).class(skin_card(&self.skin)).into()
+        let content: Element<Message> = if skin::style(&self.skin).is_some() {
+            container(content).class(skin::card(&self.skin)).into()
         } else {
             content
         };
-        match active_theme(&self.skin, &self.corners) {
+        match skin::theme(&self.skin, &self.corners) {
             Some(theme) => cosmic::iced::widget::themer(Some(theme), self.core.applet.popup_container(content)).into(),
             None => self.core.applet.popup_container(content).into(),
         }
