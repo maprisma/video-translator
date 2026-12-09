@@ -3193,16 +3193,6 @@ dependencies = [
 
 [[package]]
 name = "maprisma-kit"
-version = "0.3.1"
-source = "git+https://github.com/maprisma/maprisma-kit-rs?tag=v0.3.1#252983d927e7bf13fa591f200c7f8d159661bc19"
-dependencies = [
- "libc",
- "libcosmic",
- "serde_json",
-]
-
-[[package]]
-name = "maprisma-kit"
 version = "0.6.0"
 source = "git+https://github.com/maprisma/maprisma-kit-rs?tag=v0.6.0#4af9aff43e936712d405b6276180c3d69e424731"
 dependencies = [
@@ -3228,7 +3218,7 @@ name = "maprisma-video-translator-applet"
 version = "1.3.15"
 dependencies = [
  "libcosmic",
- "maprisma-kit 0.6.0",
+ "maprisma-kit",
  "maprisma-video-translator-control",
  "serde_json",
  "tokio",
@@ -3240,7 +3230,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libcosmic",
- "maprisma-kit 0.3.1",
+ "maprisma-kit",
  "maprisma-video-translator-control",
  "serde_json",
  "tokio",
