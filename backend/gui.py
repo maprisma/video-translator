@@ -205,6 +205,10 @@ class Window(QMainWindow):
         self.source.addItems(['auto', 'en', 'de', 'fr', 'es', 'it', 'ja', 'zh', 'ko', 'ru', 'ar'])
         self.source.setCurrentText(self.settings['source'])
         self.output = QComboBox()
+        saved_output = (self.settings.get('output') or '').strip()
+        if saved_output:
+            self.output.addItem(saved_output, saved_output)
+            self.output.setCurrentIndex(0)
         outputs_button = QPushButton('Refresh audio devices')
         outputs_button.clicked.connect(lambda: self.send('outputs'))
         self.speech_model = QComboBox()

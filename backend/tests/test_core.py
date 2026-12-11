@@ -181,11 +181,20 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(tg[0]['content'].endswith('\n\n\nHello.'))
         self.assertNotIn('/no_think', tg[0]['content'])
 
+        tg_struct = translation_messages(
+            'こんにちは', 'ja', 'German', model='translategemma-4b-it.Q4_K_M', structured_translategemma=True)
+        self.assertEqual(tg_struct, [dict(role='user', content=[dict(
+            type='text', source_lang_code='ja', target_lang_code='de', text='こんにちは')])])
+
         leaked = (
             'Übersetze den bereitgestellten Text ins Deutsche. /no_think\n\n'
             'Guten Abend, willkommen.'
         )
         self.assertEqual(clean_translation(leaked), 'Guten Abend, willkommen.')
+        self.assertEqual(
+            clean_translation('Bitte übersetzen Sie diesen Text ins Deutsche:\n\nGuten Abend.'),
+            'Guten Abend.',
+        )
         with self.assertRaises(ValueError):
             clean_translation('Only instruction text /no_think')
 
