@@ -50,7 +50,7 @@ Future<void> main() async {
 }
 
 String _readInstalledVersion() {
-  const fallback = '1.3.20';
+  const fallback = '1.3.21';
   try {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final file = File('$exeDir/data/flutter_assets/version.json');

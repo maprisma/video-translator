@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "maprisma-video-translator-applet"
-version = "1.3.20"
+version = "1.3.21"
 dependencies = [
  "libcosmic",
  "maprisma-kit",

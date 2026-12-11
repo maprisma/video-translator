@@ -346,25 +346,19 @@ def clean_translation(text):
     return text[:MAX_CAPTION_CHARS]
 
 
-def translation_messages(text, source, target, model='', *, structured_translategemma=False):
+def translation_messages(text, source, target, model=''):
     """Build chat messages for translation.
 
-    TranslateGemma models expect either Google's native structured user content
-    (for llama.cpp's embedded Jinja template) or a single user turn in Google's
-    official prompt format (no system role, no /no_think token). Other models use
-    a concise system prompt while thinking is disabled via API parameters.
+    TranslateGemma models expect a single user turn in Google's official prompt
+    format (no system role, no /no_think token). Plain string content is required
+    because llama-server strips custom fields like target_lang_code from OpenAI
+    content arrays. Other models use a concise system prompt while thinking is
+    disabled via API parameters (think=False / chat_template_kwargs.enable_thinking=False).
     """
     if 'translategemma' in (model or '').lower():
         tgt_code = _LANG_CODES.get(target, target.lower()[:2] or 'en')
         src_clean = (source or '').strip().lower()
         src_name = _LANG_NAMES.get(src_clean)
-        if structured_translategemma and src_name:
-            return [dict(role='user', content=[dict(
-                type='text',
-                source_lang_code=src_clean,
-                target_lang_code=tgt_code,
-                text=text,
-            )])]
         if src_name:
             prompt = (
                 f'You are a professional {src_name} ({src_clean}) to {target} ({tgt_code}) translator. '
@@ -1045,28 +1039,16 @@ class Provider:
         if not self.snapshot_known and self.kind != 'Online':
             self.models()
         self.used_models.add(model)  # Also cleanup failed/interrupted loading requests.
+        messages = translation_messages(text, source, self.settings['target'], model=model)
         if self.kind == 'Ollama':
-            messages = translation_messages(text, source, self.settings['target'], model=model)
             result = self.request('/api/chat', dict(model=model, messages=messages, stream=False,
                                                    keep_alive='5m', think=False, options={'temperature': 0.1}))
             return clean_translation(result['message']['content'])
         prefix = '' if self.url.endswith('/v1') else '/v1'
-        use_structured = self.kind == 'llama.cpp' and 'translategemma' in model.lower()
-        messages = translation_messages(
-            text, source, self.settings['target'], model=model, structured_translategemma=use_structured)
         extra = {'chat_template_kwargs': {'enable_thinking': False}} if self.kind == 'llama.cpp' else {}
-        try:
-            result = self.request(prefix + '/chat/completions',
-                                  dict(model=model, messages=messages, stream=False,
-                                       temperature=0.1, max_tokens=512, **extra))
-        except Exception:
-            if not use_structured:
-                raise
-            fallback_messages = translation_messages(
-                text, source, self.settings['target'], model=model, structured_translategemma=False)
-            result = self.request(prefix + '/chat/completions',
-                                  dict(model=model, messages=fallback_messages, stream=False,
-                                       temperature=0.1, max_tokens=512, **extra))
+        result = self.request(prefix + '/chat/completions',
+                              dict(model=model, messages=messages, stream=False,
+                                   temperature=0.1, max_tokens=512, **extra))
         return clean_translation(result['choices'][0]['message']['content'])
 
     def close(self):
