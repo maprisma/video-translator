@@ -167,6 +167,28 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clean_translation('<think>still thinking')
 
+    def test_no_think_prompt_not_sent_and_echoed_instructions_stripped(self):
+        from core import translation_messages
+        standard = translation_messages('Hello.', 'en', 'German', model='qwen2.5:7b')
+        self.assertEqual(len(standard), 2)
+        self.assertEqual(standard[0]['role'], 'system')
+        self.assertNotIn('/no_think', standard[0]['content'])
+
+        tg = translation_messages('Hello.', 'en', 'German', model='translategemma-4b-it.Q4_K_M')
+        self.assertEqual(len(tg), 1)
+        self.assertEqual(tg[0]['role'], 'user')
+        self.assertIn('English (en) to German (de)', tg[0]['content'])
+        self.assertTrue(tg[0]['content'].endswith('\n\n\nHello.'))
+        self.assertNotIn('/no_think', tg[0]['content'])
+
+        leaked = (
+            'Übersetze den bereitgestellten Text ins Deutsche. /no_think\n\n'
+            'Guten Abend, willkommen.'
+        )
+        self.assertEqual(clean_translation(leaked), 'Guten Abend, willkommen.')
+        with self.assertRaises(ValueError):
+            clean_translation('Only instruction text /no_think')
+
 
 class SuggestionAndThemeTests(unittest.TestCase):
     def test_target_language_changes_suggestion(self):
