@@ -13,6 +13,7 @@ import 'package:maprisma_ui/update.dart';
 
 import 'app_look.dart';
 import 'app_theme.dart';
+import 'ask_ai.dart';
 import 'bridge.dart';
 import 'desktop_look.dart' show desktopName;
 import 'i18n.dart';
@@ -38,11 +39,13 @@ class TranslatorPage extends StatefulWidget {
     required this.bridge,
     this.pollInterval = const Duration(milliseconds: 1500),
     this.updater,
+    this.askClient,
   });
 
   final Bridge bridge;
   final Duration pollInterval;
   final Updater? updater;
+  final TranslatorAskClient? askClient;
 
   @override
   State<TranslatorPage> createState() => _TranslatorPageState();
@@ -60,11 +63,23 @@ class _TranslatorPageState extends State<TranslatorPage> {
   final _endpoint = TextEditingController();
   final _modelId = TextEditingController();
   final _token = TextEditingController();
+  final _askPrompt = TextEditingController();
   final _endpointFocus = FocusNode();
   final _modelFocus = FocusNode();
   final _serverKey = GlobalKey();
   final _updatesKey = GlobalKey();
   final _scroll = ScrollController();
+
+  // Ask AI model advisor (shown only when an Ask AI client is provided and at least one helper is ready).
+  List<TranslatorAiHelper> _aiHelpers = const [];
+  String? _sharedAiHelperId = 'auto';
+  String? _selectedAiHelperId;
+  bool _askOpen = false;
+  bool _askBusy = false;
+  bool _askCancelling = false;
+  int _askRequestId = 0;
+  TranslatorAiAnswer? _askAnswer;
+  String? _askError;
 
   // Number fields wait 400 ms after the last change before they are saved.
   final Map<String, double> _pending = {};
@@ -74,13 +89,19 @@ class _TranslatorPageState extends State<TranslatorPage> {
   void initState() {
     super.initState();
     _refresh();
+    if (widget.askClient != null) unawaited(_discoverAi());
     _timer = Timer.periodic(widget.pollInterval, (_) => _refresh());
     // Closing the window: a controller without captions on screen exits, as when the Omarchy
-    // popup closed.
-    _lifecycle = AppLifecycleListener(onExitRequested: () async {
-      await widget.bridge.request({'action': 'release'}).timeout(const Duration(seconds: 3), onTimeout: () => {});
-      return AppExitResponse.exit;
-    });
+    // popup closed. Resuming refreshes Ask AI helpers (e.g. if a local model server started).
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        if (widget.askClient != null) unawaited(_discoverAi());
+      },
+      onExitRequested: () async {
+        await widget.bridge.request({'action': 'release'}).timeout(const Duration(seconds: 3), onTimeout: () => {});
+        return AppExitResponse.exit;
+      },
+    );
   }
 
   @override
@@ -89,14 +110,148 @@ class _TranslatorPageState extends State<TranslatorPage> {
     for (final timer in _saveTimers.values) {
       timer.cancel();
     }
+    widget.askClient?.cancel();
     _lifecycle.dispose();
-    for (final c in [_endpoint, _modelId, _token]) {
+    for (final c in [_endpoint, _modelId, _token, _askPrompt]) {
       c.dispose();
     }
     _endpointFocus.dispose();
     _modelFocus.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  Future<void> _discoverAi() async {
+    final client = widget.askClient;
+    if (client == null) return;
+    try {
+      final result = await client.discover();
+      if (!mounted) return;
+      setState(() {
+        _aiHelpers = result.helpers;
+        _sharedAiHelperId = result.sharedHelperId;
+      });
+    } catch (_) {
+      // Discovery failure simply leaves Ask AI hidden.
+    }
+  }
+
+  TranslatorAiDiscovery get _aiDiscovery =>
+      TranslatorAiDiscovery(helpers: _aiHelpers, sharedHelperId: _sharedAiHelperId);
+
+  TranslatorAiHelper? get _activeAiHelper => _aiDiscovery.resolve(_selectedAiHelperId);
+
+  bool get _askAvailable => _aiHelpers.isNotEmpty;
+
+  void _cancelAskAi({bool closePanel = false}) {
+    if (_askBusy) {
+      _askRequestId++;
+      widget.askClient?.cancel();
+      setState(() {
+        _askCancelling = true;
+        if (closePanel) _askOpen = false;
+      });
+    } else if (closePanel) {
+      setState(() => _askOpen = false);
+    }
+  }
+
+  Future<void> _runAskAi([String? customPrompt]) async {
+    final client = widget.askClient;
+    final helper = _activeAiHelper;
+    if (client == null || helper == null || _askBusy || _askCancelling) return;
+    final target = '${_settings['target'] ?? 'German'}';
+    final source = '${_settings['source'] ?? 'auto'}';
+    final prompt = (customPrompt ?? _askPrompt.text).trim();
+    final effectivePrompt = prompt.isNotEmpty
+        ? prompt
+        : trf(
+            'Recommend and set up the best Whisper speech recognition model and translation model for {0} (spoken: {1}).',
+            [target, source],
+          );
+    final requestId = ++_askRequestId;
+    setState(() {
+      _askOpen = true;
+      _askBusy = true;
+      _askCancelling = false;
+      _askError = null;
+    });
+    try {
+      final answer = await client.ask(
+        helper: helper,
+        userPrompt: effectivePrompt,
+        state: _state,
+        languageCode: _activeLanguage,
+      );
+      if (!mounted) return;
+      if (requestId != _askRequestId) {
+        setState(() {
+          _askBusy = false;
+          _askCancelling = false;
+        });
+        return;
+      }
+      setState(() {
+        _askAnswer = answer;
+        _askBusy = false;
+        _askCancelling = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      if (requestId != _askRequestId) {
+        setState(() {
+          _askBusy = false;
+          _askCancelling = false;
+        });
+        return;
+      }
+      setState(() {
+        _askError = '$error';
+        _askBusy = false;
+        _askCancelling = false;
+      });
+    }
+  }
+
+  Future<void> _applyAiAction(TranslatorAiAction action) async {
+    switch (action.type) {
+      case TranslatorAiActionType.selectModel:
+        final currentProvider = '${_settings['provider'] ?? ''}';
+        final currentEndpoint = '${_settings['endpoint'] ?? ''}';
+        final answer = _askAnswer;
+        final currentModels = <String>{
+          for (final m in (_state['models'] is List ? _state['models'] as List : const [])) '$m',
+        };
+        final providerChanged = answer != null &&
+            ((answer.provider.isNotEmpty && answer.provider != currentProvider) ||
+                (answer.endpoint.isNotEmpty && answer.endpoint != currentEndpoint));
+        final missingLocal = currentProvider != 'Online' && !currentModels.contains(action.value);
+        if (providerChanged || missingLocal) {
+          if (!mounted) return;
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(SnackBar(
+              content: Text(tr('That model is not available on the current translation server. Reload the model list first.')),
+              duration: const Duration(seconds: 5),
+            ));
+          return;
+        }
+        await _send({'action': 'configure', 'settings': {'model': action.value}});
+      case TranslatorAiActionType.selectProvider:
+        await _send({
+          'action': 'configure',
+          'settings': {'provider': action.value, 'model': '', 'endpoint': endpoints[action.value]},
+        });
+        await _send({'action': 'models'});
+      case TranslatorAiActionType.selectWhisper:
+        await _send({'action': 'configure', 'settings': {'speech_model': action.value}});
+      case TranslatorAiActionType.downloadWhisper:
+        if (_runtimeReady && !_locked) {
+          await _send({'action': 'download', 'speech_model': action.value});
+        }
+      case TranslatorAiActionType.loadModels:
+        await _send({'action': 'models'});
+    }
   }
 
   Json get _settings => (_state['settings'] as Map?)?.cast<String, dynamic>() ?? {};
@@ -427,6 +582,7 @@ class _TranslatorPageState extends State<TranslatorPage> {
             child: ChoiceButton(
               options: withCurrent(whisperModels, settings['speech_model'] as String?),
               value: settings['speech_model'] as String?,
+              maxButtonWidth: 320,
               onPick: (value) => _configure({'speech_model': value}),
             ),
           ),
@@ -479,17 +635,176 @@ class _TranslatorPageState extends State<TranslatorPage> {
           onPick: (value) => _configure({'model': value}),
         ),
       ]),
-      PrefRow(
-        title: tr('Find a model'),
-        subtitle: tr('Choose automatically picks an installed text model for the target language (by name, not a benchmark)'),
-        suffixes: [
-          if (settings['provider'] != 'Online')
-            OutlinedButton(
-                onPressed: canFind ? () => _send({'action': 'suggest'}) : null, child: Text(tr('Choose automatically'))),
-          OutlinedButton(onPressed: canFind ? () => _send({'action': 'models'}) : null, child: Text(tr('Load model list'))),
+      Sensitive(
+        enabled: canFind,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.md, vertical: AppSpace.sm),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(tr('Find a model'), style: Theme.of(context).textTheme.bodyMedium),
+              Text(
+                _askAvailable
+                    ? tr('Ask AI recommends and installs Whisper and translation models for your language; Choose automatically picks by name.')
+                    : tr('Choose automatically picks an installed text model for the target language (by name, not a benchmark)'),
+                style: Theme.of(context)
+                    .textTheme
+                    .bodySmall
+                    ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: AppSpace.sm),
+              Wrap(
+                spacing: AppSpace.sm,
+                runSpacing: AppSpace.xs,
+                children: [
+                  if (_askAvailable)
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('video-trans-ask-ai-button'),
+                      onPressed: canFind ? () => setState(() => _askOpen = !_askOpen) : null,
+                      icon: const Icon(Icons.auto_awesome, size: 18),
+                      label: Text(tr('Ask AI')),
+                    ),
+                  if (settings['provider'] != 'Online')
+                    OutlinedButton(
+                        onPressed: canFind ? () => _send({'action': 'suggest'}) : null,
+                        child: Text(tr('Choose automatically'))),
+                  OutlinedButton(
+                      onPressed: canFind ? () => _send({'action': 'models'}) : null,
+                      child: Text(tr('Load model list'))),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      if (_askAvailable && _askOpen) _askAiPanel(),
+    ]);
+  }
+
+  Widget _askAiPanel() {
+    final theme = Theme.of(context);
+    final helper = _activeAiHelper;
+    final canApply = _runtimeReady && !_locked;
+    final busy = _askBusy || _askCancelling;
+    return Padding(
+      key: const ValueKey('video-trans-ask-ai-panel'),
+      padding: const EdgeInsets.all(AppSpace.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.auto_awesome, size: 18, color: theme.colorScheme.primary),
+              const SizedBox(width: AppSpace.sm),
+              Expanded(
+                child: Text(
+                  helper != null ? trf('Ask AI · {0}', [helper.destination]) : tr('Ask AI'),
+                  style: theme.textTheme.titleSmall,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (_aiHelpers.length > 1 || helper == null)
+                ChoiceButton(
+                  options: [for (final h in _aiHelpers) (h.id, h.name)],
+                  value: helper?.id,
+                  maxButtonWidth: 260,
+                  onPick: (id) => setState(() => _selectedAiHelperId = id),
+                ),
+              const SizedBox(width: AppSpace.xs),
+              IconButton(
+                tooltip: tr('Close'),
+                icon: const Icon(Icons.close, size: 18),
+                onPressed: () => _cancelAskAi(closePanel: true),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppSpace.xs),
+          if (helper != null)
+            Text(
+              helper.forwardingWarning,
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            )
+          else
+            Text(
+              _sharedAiHelperId == null
+                  ? tr('Your shared AI helper setting could not be read. Choose a helper above to continue.')
+                  : trf('Your configured AI helper ({0}) is not available right now. Choose another helper above to continue.',
+                      [_sharedAiHelperId]),
+              key: const ValueKey('video-trans-ask-ai-unavailable'),
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+            ),
+          const SizedBox(height: AppSpace.sm),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('video-trans-ask-ai-input'),
+                  controller: _askPrompt,
+                  enabled: helper != null && !busy,
+                  decoration: InputDecoration(
+                    hintText: tr('Ask for faster, smaller, or more accurate models…'),
+                    isDense: true,
+                    border: const OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => _runAskAi(),
+                ),
+              ),
+              const SizedBox(width: AppSpace.sm),
+              if (busy)
+                OutlinedButton(
+                  key: const ValueKey('video-trans-ask-ai-cancel'),
+                  onPressed: _askCancelling ? null : () => _cancelAskAi(),
+                  child: Text(_askCancelling ? tr('Cancelling…') : tr('Cancel')),
+                )
+              else
+                FilledButton(
+                  key: const ValueKey('video-trans-ask-ai-submit'),
+                  onPressed: helper != null ? _runAskAi : null,
+                  child: Text(tr('Ask')),
+                ),
+            ],
+          ),
+          if (busy) ...[
+            const SizedBox(height: AppSpace.sm),
+            const LinearProgressIndicator(),
+          ],
+          if (_askError case final error?) ...[
+            const SizedBox(height: AppSpace.sm),
+            Text(error, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error)),
+          ],
+          if (_askAnswer case final answer?) ...[
+            if (answer.text.isNotEmpty) ...[
+              const SizedBox(height: AppSpace.sm),
+              SelectableText(
+                answer.text,
+                key: const ValueKey('video-trans-ask-ai-answer'),
+                style: theme.textTheme.bodyMedium,
+              ),
+            ],
+            if (answer.actions.isNotEmpty) ...[
+              const SizedBox(height: AppSpace.sm),
+              Wrap(
+                spacing: AppSpace.sm,
+                runSpacing: AppSpace.xs,
+                children: [
+                  for (final action in answer.actions)
+                    OutlinedButton.icon(
+                      onPressed: canApply ? () => _applyAiAction(action) : null,
+                      icon: Icon(
+                        action.type == TranslatorAiActionType.downloadWhisper
+                            ? Icons.download_outlined
+                            : Icons.check_circle_outline,
+                        size: 16,
+                      ),
+                      label: Text(action.label),
+                    ),
+                ],
+              ),
+            ],
+          ],
         ],
       ),
-    ]);
+    );
   }
 
   Widget _serverGroup() {

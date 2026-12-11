@@ -843,6 +843,9 @@ class Window(QMainWindow):
         elif action == 'stop':
             self.close()
         elif action == 'download':
+            model = request.get('speech_model')
+            if isinstance(model, str) and model and not (self.running or self.stopping or self.downloading):
+                self.configure({'settings': {'speech_model': model}})
             self.download_whisper()
         elif action == 'cancel-download':
             self.stop_capture()

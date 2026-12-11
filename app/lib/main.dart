@@ -3,6 +3,7 @@
 // bridge.sh; the panel applet starts it ("Open Maprisma Video Translator…").
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import 'package:maprisma_ui/window_style.dart';
 import 'package:maprisma_ui/errors.dart' show installMaprismaErrorHandlers;
 
 import 'app_theme.dart';
+import 'ask_ai.dart';
 import 'bridge.dart';
 import 'desktop_look.dart';
 import 'desktop_theme.dart';
@@ -39,7 +41,27 @@ Future<void> main() async {
   desktopLook.value = await watcher.read();
   // The saved size before the window shows (it shows with the first frame).
   await appWindow.restore();
-  runApp(TranslatorApp(bridge: Bridge(), lookWatcher: watcher, startUpdater: true));
+  runApp(TranslatorApp(
+    bridge: Bridge(),
+    lookWatcher: watcher,
+    startUpdater: true,
+    askClient: KitTranslatorAskClient(),
+  ));
+}
+
+String _readInstalledVersion() {
+  const fallback = '1.3.17';
+  try {
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final file = File('$exeDir/data/flutter_assets/version.json');
+    if (!file.existsSync()) return fallback;
+    final data = jsonDecode(file.readAsStringSync());
+    final raw = data is Map ? '${data['version'] ?? ''}'.trim() : '';
+    final clean = raw.split('+').first.trim();
+    return clean.isNotEmpty ? clean : fallback;
+  } catch (_) {
+    return fallback;
+  }
 }
 
 class TranslatorApp extends StatefulWidget {
@@ -51,6 +73,7 @@ class TranslatorApp extends StatefulWidget {
     this.onClose,
     this.updater,
     this.startUpdater = false,
+    this.askClient,
   });
 
   final Bridge bridge;
@@ -70,6 +93,9 @@ class TranslatorApp extends StatefulWidget {
   /// Starts scheduled update checks on mount (false by default so widget tests
   /// never leak timers or perform network requests).
   final bool startUpdater;
+
+  /// Injectable Ask AI client (null in widget tests that don't exercise Ask AI).
+  final TranslatorAskClient? askClient;
 
   @override
   State<TranslatorApp> createState() => _TranslatorAppState();
@@ -97,7 +123,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
             id: 'video',
             repo: 'maprisma/video-translator',
             assetPrefix: 'Maprisma-Video-Translator',
-            version: '1.3.16',
+            version: _readInstalledVersion(),
           ),
           language: interfaceLanguage == 'auto' ? systemLanguage() : interfaceLanguage,
         );
@@ -170,7 +196,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
               },
               home: EscapeCloses(
                 onClose: widget.onClose ?? appWindow.close,
-                child: TranslatorPage(bridge: widget.bridge, updater: _updater),
+                child: TranslatorPage(bridge: widget.bridge, updater: _updater, askClient: widget.askClient),
               ),
             );
           },

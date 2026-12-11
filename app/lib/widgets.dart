@@ -219,6 +219,7 @@ class ChoiceButton extends StatelessWidget {
     this.searchable = false,
     this.title = '',
     this.optionColor,
+    this.maxButtonWidth,
   });
 
   final List<Option> options;
@@ -227,32 +228,57 @@ class ChoiceButton extends StatelessWidget {
   final bool searchable;
   final String title;
   final Color? Function(String)? optionColor;
+  final double? maxButtonWidth;
 
   static const double width = 240;
+  static const double maxWidth = 420;
 
   void _pick(String? picked) {
     if (picked != null && picked != value) onPick(picked);
   }
 
+  double _neededWidth(BuildContext context, String label) {
+    if (label.isEmpty) return width;
+    final style = Theme.of(context).textTheme.labelLarge;
+    final painter = TextPainter(
+      text: TextSpan(text: label, style: style),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    // Horizontal padding (2 * AppSpace.md) + dropdown icon (20) + gap & border buffer (16).
+    return painter.width + AppSpace.md * 2 + 36;
+  }
+
   @override
   Widget build(BuildContext context) {
     final current = options.where((o) => o.$1 == value).firstOrNull;
-    Widget face(VoidCallback? onPressed) => SizedBox(
-          width: width,
-          child: OutlinedButton(
-            onPressed: options.isEmpty ? null : onPressed,
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
-              alignment: Alignment.centerLeft,
-            ),
-            child: Row(
-              children: [
-                Expanded(child: Text(current?.$2 ?? '', overflow: TextOverflow.ellipsis)),
-                const Icon(Icons.arrow_drop_down, size: 20),
-              ],
-            ),
+    final label = current?.$2 ?? '';
+    final screenCap = (MediaQuery.sizeOf(context).width - 200).clamp(width, maxWidth);
+    final cap = maxButtonWidth == null ? screenCap : maxButtonWidth!.clamp(width, screenCap);
+    final needed = _neededWidth(context, label);
+    final buttonWidth = needed.clamp(width, cap);
+    final clipped = needed > buttonWidth + 1;
+
+    Widget face(VoidCallback? onPressed) {
+      final button = SizedBox(
+        width: buttonWidth,
+        child: OutlinedButton(
+          onPressed: options.isEmpty ? null : onPressed,
+          style: OutlinedButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: AppSpace.md),
+            alignment: Alignment.centerLeft,
           ),
-        );
+          child: Row(
+            children: [
+              Expanded(child: Text(label, overflow: TextOverflow.ellipsis)),
+              const Icon(Icons.arrow_drop_down, size: 20),
+            ],
+          ),
+        ),
+      );
+      return clipped ? Tooltip(message: label, child: button) : button;
+    }
     if (searchable) {
       return face(() async {
         _pick(await showDialog<String>(
@@ -277,7 +303,7 @@ class ChoiceButton extends StatelessWidget {
                   Container(width: 12, height: 12, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
                   const SizedBox(width: 8),
                 ],
-                Text(option.$2, overflow: TextOverflow.ellipsis),
+                Flexible(child: Text(option.$2, overflow: TextOverflow.ellipsis)),
               ]),
             ),
           ),
