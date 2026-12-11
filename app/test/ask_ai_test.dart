@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -35,6 +36,7 @@ class _FakeAskClient implements TranslatorAskClient {
   final Object? error;
   Completer<TranslatorAiAnswer>? pending;
   final prompts = <String>[];
+  final installed = <(String, String)>[];
   bool cancelled = false;
 
   @override
@@ -53,6 +55,18 @@ class _FakeAskClient implements TranslatorAskClient {
     if (error != null) throw error!;
     return answer ??
         TranslatorAiAnswer(text: 'Use small Whisper and gemma.', actions: const [], helperName: helper.name);
+  }
+
+  @override
+  Future<String> installTranslationModel({
+    required LocalTranslationModelSpec spec,
+    required String provider,
+    required void Function(ModelInstallProgress progress) onProgress,
+    required bool Function() isCancelled,
+  }) async {
+    installed.add((provider, spec.id));
+    onProgress(const ModelInstallProgress(status: 'Installed', fraction: 1.0));
+    return 'qwen2.5-7b-instruct-q4_k_m';
   }
 
   @override
@@ -224,6 +238,41 @@ Advice text.
       );
       expect(parsed.text, 'Advice text.');
       expect(parsed.actions, isEmpty);
+    });
+
+    test('parses install_translation_model for llama.cpp with deterministic label', () {
+      const raw = '''
+For Japanese to German on llama.cpp, install Qwen 2.5 7B.
+```json
+{"actions": [{"type": "install_translation_model", "value": "qwen2.5:7b", "label": "Spoofed"}]}
+```
+''';
+      final parsed = parseTranslatorAiAnswer(
+        raw,
+        helperName: 'Antigravity',
+        availableModels: const {},
+        provider: 'llama.cpp',
+      );
+      expect(parsed.actions.length, 1);
+      expect(parsed.actions.first.type, TranslatorAiActionType.installTranslationModel);
+      expect(parsed.actions.first.value, 'qwen2.5:7b');
+      expect(parsed.actions.first.label, 'Install Qwen 2.5 7B (4.7 GB)');
+    });
+  });
+
+  group('effectiveHelperEnvironment', () {
+    test('reads PATH entries from systemd environment.d/*.conf while preserving inherited PATH', () {
+      final tmp = Directory.systemTemp.createTempSync('vt-envd-');
+      addTearDown(() => tmp.deleteSync(recursive: true));
+      final envDir = Directory('${tmp.path}/environment.d')..createSync();
+      File('${envDir.path}/90-shared-ai.conf').writeAsStringSync('PATH=/mnt/Data/Ai/bin:\$PATH\n');
+
+      final enriched = effectiveHelperEnvironment(
+        {'HOME': tmp.path, 'PATH': '/usr/local/bin:/usr/bin'},
+        homeOverride: tmp.path,
+        configHome: tmp.path,
+      );
+      expect(enriched['PATH'], '/mnt/Data/Ai/bin:/usr/local/bin:/usr/bin');
     });
   });
 

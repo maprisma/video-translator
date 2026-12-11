@@ -81,6 +81,13 @@ class _TranslatorPageState extends State<TranslatorPage> {
   TranslatorAiAnswer? _askAnswer;
   String? _askError;
 
+  // Local translation model install state (llama.cpp GGUF / Ollama pull).
+  String? _installingModelId;
+  String _installModelStatus = '';
+  double? _installModelProgress;
+  bool _cancelModelInstall = false;
+  String? _installModelError;
+
   // Number fields wait 400 ms after the last change before they are saved.
   final Map<String, double> _pending = {};
   final Map<String, Timer> _saveTimers = {};
@@ -106,6 +113,7 @@ class _TranslatorPageState extends State<TranslatorPage> {
 
   @override
   void dispose() {
+    _cancelModelInstall = true;
     _timer?.cancel();
     for (final timer in _saveTimers.values) {
       timer.cancel();
@@ -237,6 +245,11 @@ class _TranslatorPageState extends State<TranslatorPage> {
           return;
         }
         await _send({'action': 'configure', 'settings': {'model': action.value}});
+      case TranslatorAiActionType.installTranslationModel:
+        final spec = findLocalTranslationSpec(action.value);
+        if (spec != null) {
+          await _installLocalTranslationModel(spec);
+        }
       case TranslatorAiActionType.selectProvider:
         await _send({
           'action': 'configure',
@@ -251,6 +264,53 @@ class _TranslatorPageState extends State<TranslatorPage> {
         }
       case TranslatorAiActionType.loadModels:
         await _send({'action': 'models'});
+    }
+  }
+
+  Future<void> _installLocalTranslationModel(LocalTranslationModelSpec spec) async {
+    final client = widget.askClient;
+    if (client == null || _installingModelId != null) return;
+    final provider = '${_settings['provider'] ?? ''}';
+    setState(() {
+      _installingModelId = spec.id;
+      _installModelStatus = trf('Preparing {0}…', [spec.label]);
+      _installModelProgress = null;
+      _cancelModelInstall = false;
+      _installModelError = null;
+    });
+    try {
+      final installedModel = await client.installTranslationModel(
+        spec: spec,
+        provider: provider,
+        onProgress: (p) {
+          if (!mounted) return;
+          setState(() {
+            _installModelStatus = p.status;
+            _installModelProgress = p.fraction;
+          });
+        },
+        isCancelled: () => _cancelModelInstall || !mounted,
+      );
+      if (!mounted) return;
+      await _send({'action': 'models'});
+      if (!mounted) return;
+      if (installedModel.isNotEmpty) {
+        await _send({'action': 'configure', 'settings': {'model': installedModel}});
+      }
+      if (!mounted) return;
+      setState(() {
+        _installingModelId = null;
+        _installModelStatus = '';
+        _installModelProgress = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _installingModelId = null;
+        _installModelStatus = '';
+        _installModelProgress = null;
+        _installModelError = _cancelModelInstall ? null : '$error'.replaceFirst('Bad state: ', '');
+      });
     }
   }
 
@@ -789,9 +849,10 @@ class _TranslatorPageState extends State<TranslatorPage> {
                 children: [
                   for (final action in answer.actions)
                     OutlinedButton.icon(
-                      onPressed: canApply ? () => _applyAiAction(action) : null,
+                      onPressed: canApply && _installingModelId == null ? () => _applyAiAction(action) : null,
                       icon: Icon(
-                        action.type == TranslatorAiActionType.downloadWhisper
+                        action.type == TranslatorAiActionType.downloadWhisper ||
+                                action.type == TranslatorAiActionType.installTranslationModel
                             ? Icons.download_outlined
                             : Icons.check_circle_outline,
                         size: 16,
@@ -801,6 +862,37 @@ class _TranslatorPageState extends State<TranslatorPage> {
                 ],
               ),
             ],
+          ],
+          if (_installingModelId != null) ...[
+            const SizedBox(height: AppSpace.sm),
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _installModelStatus,
+                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 4),
+                      LinearProgressIndicator(value: _installModelProgress),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: AppSpace.sm),
+                OutlinedButton(
+                  key: const ValueKey('video-trans-install-cancel'),
+                  onPressed: () => setState(() => _cancelModelInstall = true),
+                  child: Text(tr('Cancel')),
+                ),
+              ],
+            ),
+          ],
+          if (_installModelError case final err?) ...[
+            const SizedBox(height: AppSpace.sm),
+            Text(err, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error)),
           ],
         ],
       ),
