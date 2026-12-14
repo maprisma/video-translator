@@ -299,5 +299,6 @@
   "Could not confirm that the server on this loopback port belongs to your user account; refusing to send text to it.": "No se pudo confirmar que el servidor en este puerto loopback pertenezca a tu cuenta de usuario; se rechaza el envío de texto.",
   "llama.cpp is running — no models in {0} yet.": "llama.cpp se está ejecutando — todavía no hay modelos en {0}.",
   "llama.cpp has no models in {0} yet.": "llama.cpp todavía no tiene modelos en {0}.",
-  "its model folder": "su carpeta de modelos"
+  "its model folder": "su carpeta de modelos",
+  "Verifying checksums…": "Verificando sumas de comprobación…"
 }

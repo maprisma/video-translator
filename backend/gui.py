@@ -92,6 +92,7 @@ class Window(QMainWindow):
         self.running = False
         self.starting = False
         self.downloading = False
+        self.download_progress = None
         self.stopping = False
         self.last_error = ''
         self.models = []
@@ -163,7 +164,6 @@ class Window(QMainWindow):
         self.captions = QTextEdit()
         self.captions.setObjectName('videoTransCaptions')
         self.captions.setReadOnly(True)
-        self.captions.setPlaceholderText('Select an audio input and a translation model in Settings, then press Start.')
         self.captions.document().setMaximumBlockCount(int(self.settings['history_lines']))
         self.tabs.addTab(self.captions, 'Captions')
         self.settings_widget = QWidget()
@@ -298,7 +298,6 @@ class Window(QMainWindow):
     def set_status(self, text):
         text = str(text)[:MAX_STATUS_CHARS]
         self.status.setText(text)
-        self.captions.setPlaceholderText(text)
 
     def overlay_visible(self):
         return self.layer_open if self.layer_mode else self.isVisible()
@@ -440,7 +439,7 @@ class Window(QMainWindow):
             self.end_worker_units()
             self.set_status('Still ending the previous speech worker · try again in a moment.')
             return False
-        if action in ('start', 'models', 'suggest'):
+        if action in ('start', 'download', 'models', 'suggest'):
             self.last_error = ''
         if self.process.state() == QProcess.NotRunning:
             # Each worker start checks the runtime's receipt again (for the message): setup may
@@ -599,9 +598,12 @@ class Window(QMainWindow):
             return
         self.save()
         self.downloading = True
+        self.download_progress = dict(model=self.speech_model.currentText(), downloaded=0, total=0,
+                                      percent=None, phase='downloading')
         self.set_status('Downloading/checking Whisper ' + self.speech_model.currentText() + '…')
         if self.send('download') is False:
             self.downloading = False
+            self.download_progress = None
         else:
             self.deadline.start(START_DEADLINE_MS)
 
@@ -628,16 +630,33 @@ class Window(QMainWindow):
                     self.checks = [row if item['id'] == row['id'] else item for item in self.checks]
                 else:
                     self.checks.append(row)
+                if row['id'] == 'whisper' and row['status'] in ('ok', 'error'):
+                    self.download_progress = None
             elif kind == 'owned_service':
                 # Every one is kept until a cleanup confirms it stopped, also across provider switches.
                 if event.get('unit') in OWNED_SERVICES and event['unit'] not in self.owned_services:
                     self.owned_services.append(event['unit'])
+            elif kind == 'download_progress':
+                model = str(event.get('model') or self.speech_model.currentText())[:40]
+                downloaded = max(0, int(event.get('downloaded') or 0))
+                total = max(0, int(event.get('total') or 0))
+                raw_pct = event.get('percent')
+                percent = max(0, min(100, int(raw_pct))) if isinstance(raw_pct, (int, float)) and not isinstance(raw_pct, bool) else None
+                phase = 'verifying' if event.get('phase') == 'verifying' else 'downloading'
+                self.download_progress = dict(model=model, downloaded=downloaded, total=total,
+                                              percent=percent, phase=phase)
+                if phase == 'verifying':
+                    self.set_status(f'Verifying Whisper {model} checksums…')
+                elif percent is not None:
+                    self.set_status(f'Downloading Whisper {model}… {percent}%')
             elif kind == 'downloaded':
                 self.downloading = False
+                self.download_progress = None
                 self.deadline.stop()
                 self.set_status('Whisper ' + event['model'] + ' downloaded and ready. Press Start to translate.')
             elif kind == 'started':
                 self.starting = False
+                self.download_progress = None
                 self.deadline.stop()
                 self.set_status('Listening · waiting for speech from the selected audio device…')
             elif kind in ('error', 'status'):
@@ -691,9 +710,12 @@ class Window(QMainWindow):
             for item in self.checks:
                 if item['status'] == 'checking':
                     item.update(status='error', detail='Startup could not complete this check')
+        was_downloading = self.downloading
+        was_stopping = self.stopping
         self.running = False
         self.starting = False
         self.downloading = False
+        self.download_progress = None
         self.stopping = False
         self.start.setEnabled(True)
         self.stop.setEnabled(False)
@@ -706,6 +728,8 @@ class Window(QMainWindow):
             self.set_status('Worker exited unexpectedly. Check provider configuration and restart.')
         elif self.last_error:
             self.set_status(self.last_error + ' · worker stopped')
+        elif was_downloading and was_stopping:
+            self.set_status('Whisper download cancelled.')
         else:
             self.set_status('Stopped · speech worker exited; captions retained')
 
@@ -756,7 +780,8 @@ class Window(QMainWindow):
         return dict(settings=settings, models=self.models, checks=self.checks,
                     destination=endpoint_destination(settings['endpoint'], settings.get('provider', '')),
                     outputs=[dict(name=self.output.itemData(i), label=self.output.itemText(i)) for i in range(self.output.count())],
-                    running=self.running, starting=self.starting, downloading=self.downloading, stopping=self.stopping, overlay=self.overlay_visible(),
+                    running=self.running, starting=self.starting, downloading=self.downloading,
+                    download_progress=self.download_progress, stopping=self.stopping, overlay=self.overlay_visible(),
                     key_ready=bool(self.token.text()), remember_token=self.remember.isChecked(),
                     status=self.status.text(), text_colors=text_color_options(self.text_color.currentData()))
 

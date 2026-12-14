@@ -191,17 +191,21 @@ class WindowTests(WindowFixture):
         self.event(dict(type='caption', language='en', text='New sentence.'))
         self.assertEqual(self.window.captions.toPlainText(), 'New sentence.')
 
-    def test_start_sends_capture_command_and_replaces_idle_placeholder(self):
+    def test_start_sends_capture_command_and_keeps_captions_free_of_status(self):
         self.window.output.addItem('Playback', 'playback.monitor')
         self.window.model.setCurrentText('local-model')
         self.window.start_capture()
         self.window.send.assert_called_with('start')
         self.assertTrue(self.window.running)
         self.assertTrue(self.window.starting)
-        self.assertIn('Starting translation', self.window.captions.placeholderText())
+        self.assertIn('Starting translation', self.window.status.text())
+        self.assertEqual(self.window.captions.placeholderText(), '')
+        self.assertEqual(self.window.captions.toPlainText(), '')
         self.event(dict(type='started'))
         self.assertFalse(self.window.starting)
-        self.assertIn('Listening', self.window.captions.placeholderText())
+        self.assertIn('Listening', self.window.status.text())
+        self.assertEqual(self.window.captions.placeholderText(), '')
+        self.assertEqual(self.window.captions.toPlainText(), '')
 
     def test_failed_start_does_not_leave_panel_showing_stop(self):
         self.window.output.addItem('Playback', 'playback.monitor')
@@ -211,7 +215,8 @@ class WindowTests(WindowFixture):
         self.assertFalse(self.window.running)
         self.assertFalse(self.window.starting)
         self.assertTrue(self.window.start.isEnabled())
-        self.assertIn('Worker failed', self.window.captions.placeholderText())
+        self.assertIn('Worker failed', self.window.status.text())
+        self.assertEqual(self.window.captions.placeholderText(), '')
 
     def test_startup_check_results_are_exposed_to_native_panel(self):
         self.event(dict(type='check', id='whisper', label='Whisper', status='ok', detail='small · ready'))
@@ -227,9 +232,24 @@ class WindowTests(WindowFixture):
         self.window.send.assert_called_with('download')
         self.assertTrue(self.window.downloading)
         self.assertFalse(self.window.running)
+        self.event(dict(type='download_progress', model='medium', downloaded=750_000_000,
+                        total=1_500_000_000, percent=50, phase='downloading'))
+        snap = self.window.snapshot()
+        self.assertEqual(snap['download_progress']['percent'], 50)
+        self.assertIn('50%', self.window.status.text())
         self.event(dict(type='downloaded', model='medium'))
         self.assertFalse(self.window.downloading)
+        self.assertIsNone(self.window.snapshot()['download_progress'])
         self.assertIn('downloaded and ready', self.window.status.text())
+
+    def test_cancel_download_clears_progress_and_reports_cancelled(self):
+        self.window.speech_model.setCurrentText('turbo')
+        self.window.handle_request({'action': 'download'})
+        self.window.stopping = True
+        self.window.finished(0, gui.QProcess.NormalExit)
+        self.assertFalse(self.window.downloading)
+        self.assertIsNone(self.window.snapshot()['download_progress'])
+        self.assertEqual(self.window.status.text(), 'Whisper download cancelled.')
 
     def test_layer_state_contains_captions_but_never_credentials(self):
         self.window.layer_mode = True
@@ -358,7 +378,7 @@ class HostileStateTests(WindowFixture):
                         endpoint='http://127.0.0.1:8080', reason='r' * 1_000_000))
         self.assertLess(len(json.dumps(self.window.snapshot())), 64 * 1024)
         brief = self.window.handle_request(dict(action='brief', keep=True))
-        self.assertEqual(set(brief), {'running', 'starting', 'settings'})
+        self.assertEqual(set(brief), {'running', 'starting', 'settings', 'code'})
         self.assertEqual(brief['settings']['target'], 'German')
         self.assertLess(len(json.dumps(brief)), 200)
 

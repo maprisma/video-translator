@@ -80,6 +80,21 @@ class StepTests(unittest.TestCase):
         self.assertEqual(step['fixes'][0]['action'], 'download')
         self.assertEqual(step['fixes'][1]['settings'], dict(speech_model='small'))
 
+    def test_whisper_step_shows_downloading_without_duplicate_fix(self):
+        state = self.state(speech_model='turbo')
+        state['downloading'] = True
+        step = self.failed(state)[0]
+        self.assertEqual(step['id'], 'whisper')
+        self.assertIn('Downloading Whisper turbo', step['problem'])
+        self.assertEqual(step['fixes'], [])
+
+        # Also activates for startup download via download_progress
+        startup = self.state(speech_model='turbo')
+        startup['download_progress'] = {'model': 'turbo', 'percent': 10, 'phase': 'downloading'}
+        step2 = self.failed(startup)[0]
+        self.assertIn('Downloading Whisper turbo', step2['problem'])
+        self.assertEqual(step2['fixes'], [])
+
     def test_missing_local_provider_suggests_alternatives(self):
         with patch.object(readiness, 'local_available', side_effect=lambda kind, url: kind == 'Ollama'):
             step = self.failed(self.state())[0]

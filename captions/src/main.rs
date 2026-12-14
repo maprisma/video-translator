@@ -385,15 +385,7 @@ impl Captions {
         } else if self.rect.is_none() && self.area.is_some() {
             tasks.push(self.place());
         }
-        let caption_received = self.view.get("caption_received").and_then(Value::as_bool) == Some(true);
-        let mut text = self.view.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-        if text.is_empty() && !caption_received {
-            text = Some(self.view.get("status").and_then(Value::as_str).unwrap_or(""))
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Starting captions…")
-                .to_string();
-            text = maprisma_video_translator_control::tr(&text);
-        }
+        let text = caption_text(&self.view);
         if text != self.text {
             self.text = text;
             // Follow new captions: stay at the bottom as the text grows.
@@ -702,9 +694,37 @@ impl cosmic::Application for Captions {
     }
 }
 
+fn caption_text(view: &Value) -> String {
+    view.get("text").and_then(Value::as_str).unwrap_or("").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_text_never_shows_internal_status() {
+        let downloading = serde_json::json!({
+            "text": "",
+            "status": "Downloading/checking Whisper turbo…",
+            "caption_received": false,
+        });
+        assert_eq!(caption_text(&downloading), "");
+
+        let starting = serde_json::json!({
+            "text": "",
+            "status": "",
+            "caption_received": false,
+        });
+        assert_eq!(caption_text(&starting), "");
+
+        let translated = serde_json::json!({
+            "text": "Guten Tag.",
+            "status": "Listening · detected en → German",
+            "caption_received": true,
+        });
+        assert_eq!(caption_text(&translated), "Guten Tag.");
+    }
 
     #[test]
     fn huge_ppm_sizes_do_not_overflow() {

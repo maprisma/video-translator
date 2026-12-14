@@ -168,13 +168,35 @@ class ProviderTests(unittest.TestCase):
             clean_translation('<think>still thinking')
 
     def test_no_think_prompt_not_sent_and_echoed_instructions_stripped(self):
-        from core import translation_messages
+        from core import translation_chat_template_kwargs, translation_messages
         standard = translation_messages('Hello.', 'en', 'German', model='qwen2.5:7b')
         self.assertEqual(len(standard), 2)
         self.assertEqual(standard[0]['role'], 'system')
         self.assertNotIn('/no_think', standard[0]['content'])
 
-        tg = translation_messages('Hello.', 'en', 'German', model='translategemma-4b-it.Q4_K_M')
+        # TranslateGemma on llama.cpp: raw user text + language codes in chat_template_kwargs
+        # (llama-server renders the official GGUF template itself; manual prompt causes double wrapping).
+        tg_llama = translation_messages('こんにちは。', 'ja', 'German', model='translategemma-4b-it.Q4_K_M', provider='llama.cpp')
+        self.assertEqual(tg_llama, [{'role': 'user', 'content': 'こんにちは。'}])
+        self.assertEqual(
+            translation_chat_template_kwargs('ja', 'German', model='translategemma-4b-it.Q4_K_M', provider='llama.cpp'),
+            {'enable_thinking': False, 'source_lang_code': 'ja', 'target_lang_code': 'de'},
+        )
+        self.assertEqual(
+            translation_chat_template_kwargs('auto', 'German', model='translategemma-4b-it.Q4_K_M', provider='llama.cpp'),
+            {'enable_thinking': False, 'source_lang_code': 'en', 'target_lang_code': 'de'},
+        )
+        self.assertEqual(
+            translation_chat_template_kwargs('ja', 'German', model='qwen2.5:7b', provider='llama.cpp'),
+            {'enable_thinking': False},
+        )
+        self.assertEqual(
+            translation_chat_template_kwargs('ja', 'German', model='translategemma-4b-it.Q4_K_M', provider='Ollama'),
+            {},
+        )
+
+        # TranslateGemma on Ollama / Online still uses the single-user official prompt format.
+        tg = translation_messages('Hello.', 'en', 'German', model='translategemma-4b-it.Q4_K_M', provider='Ollama')
         self.assertEqual(len(tg), 1)
         self.assertEqual(tg[0]['role'], 'user')
         self.assertIsInstance(tg[0]['content'], str)
@@ -191,8 +213,100 @@ class ProviderTests(unittest.TestCase):
             clean_translation('Bitte übersetzen Sie diesen Text ins Deutsche:\n\nGuten Abend.'),
             'Guten Abend.',
         )
+        self.assertEqual(
+            clean_translation('Bitte übersetzen Sie folgenden Text ins Deutsche:\n\nGuten Abend.'),
+            'Guten Abend.',
+        )
+        self.assertEqual(
+            clean_translation('Bitte übersetzen Sie folgenden Text ins Deutsche: Guten Abend.'),
+            'Guten Abend.',
+        )
+        self.assertEqual(
+            clean_translation(
+                'Ich bin ein professioneller Japanisch-Deutsch-Übersetzer. '
+                'Mein Ziel ist es, die Bedeutung genau wiederzugeben.\n'
+                'Bitte übersetzen Sie folgenden Text ins Deutsche:\n\nGuten Abend.'
+            ),
+            'Guten Abend.',
+        )
+        self.assertEqual(
+            clean_translation(
+                'Sie sind ein professioneller Japanisch-Deutsch-Übersetzer. '
+                'Geben Sie nur die deutsche Übersetzung aus.\n\nGuten Abend.'
+            ),
+            'Guten Abend.',
+        )
         with self.assertRaises(ValueError):
             clean_translation('Only instruction text /no_think')
+
+    def test_clean_translation_filters_internals_and_untranslated_across_models(self):
+        from core import UntranslatedError
+        # Gemma 4 channel thought tokens
+        self.assertEqual(
+            clean_translation('<|channel>thought\nLet me translate this.<channel|>Guten Tag.'),
+            'Guten Tag.',
+        )
+        # Magistral [THINK]...[/THINK]
+        self.assertEqual(
+            clean_translation('[THINK]Step 1: analyze Japanese.[/THINK]\nHallo Welt.'),
+            'Hallo Welt.',
+        )
+        # Prefilled opening tag -> only closing tag in completion
+        self.assertEqual(
+            clean_translation('Thinking about grammar...\n</think>\nDas ist richtig.'),
+            'Das ist richtig.',
+        )
+        # Harmony / gpt-oss channel tokens
+        self.assertEqual(
+            clean_translation('<|channel|>analysis<|message|>plan<|end|><|start|>assistant<|channel|>final<|message|>Fertig.<|return|>'),
+            'Fertig.',
+        )
+        # Unclosed reasoning from any model raises
+        for broken in ('<thought>still going', '[THINK]no close', '<|channel>thought\nforever'):
+            with self.assertRaises(ValueError):
+                clean_translation(broken)
+        # Bilingual output -> only translated line kept
+        self.assertEqual(
+            clean_translation('Original: Hello world\nTranslation: Hallo Welt', source_text='Hello world', source_lang='en', target_lang='German'),
+            'Hallo Welt',
+        )
+        # Leading label, code fence, trailing note, outer quotes
+        self.assertEqual(
+            clean_translation('German: "Hallo Welt"\n\nNote: informal greeting.', source_text='Hello world', source_lang='en', target_lang='German'),
+            'Hallo Welt',
+        )
+        self.assertEqual(
+            clean_translation('```\nGuten Morgen.\n```', source_text='Good morning.', source_lang='en', target_lang='German'),
+            'Guten Morgen.',
+        )
+        # Untranslated Japanese returned for German target -> rejected as UntranslatedError
+        with self.assertRaises(UntranslatedError):
+            clean_translation('こんにちは、今日はいい天気ですね。', source_text='こんにちは、今日はいい天気ですね。', source_lang='ja', target_lang='German')
+        # Untranslated English sentence returned verbatim for German target -> rejected
+        with self.assertRaises(UntranslatedError):
+            clean_translation('Welcome back to the channel today.', source_text='Welcome back to the channel today.', source_lang='en', target_lang='German')
+        # Refusal / meta-commentary -> rejected
+        with self.assertRaises(UntranslatedError):
+            clean_translation('Please provide the text you would like me to translate.')
+        # Proper nouns / short borrowed phrases that stay identical are preserved
+        self.assertEqual(
+            clean_translation('Deutsche Bank', source_text='Deutsche Bank', source_lang='en', target_lang='German'),
+            'Deutsche Bank',
+        )
+        self.assertEqual(
+            clean_translation('New York City', source_text='New York City', source_lang='en', target_lang='German'),
+            'New York City',
+        )
+        # Longer sentence containing "As an AI researcher..." is preserved
+        self.assertEqual(
+            clean_translation('As an AI researcher, I study language models.', source_text='Als KI-Forscher untersuche ich Sprachmodelle.', source_lang='de', target_lang='English'),
+            'As an AI researcher, I study language models.',
+        )
+        # Same language (German -> German) is allowed
+        self.assertEqual(
+            clean_translation('Willkommen zurück auf dem Kanal.', source_text='Willkommen zurück auf dem Kanal.', source_lang='de', target_lang='German'),
+            'Willkommen zurück auf dem Kanal.',
+        )
 
 
 class SuggestionAndThemeTests(unittest.TestCase):

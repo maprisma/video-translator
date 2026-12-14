@@ -264,11 +264,14 @@ def device_step(settings, outputs):
     return step('device', 'Audio device', problem, fixes + [switch])
 
 
-def whisper_step(settings):
+def whisper_step(settings, downloading=False):
     model = settings.get('speech_model', 'small')
     if whisper_cached(model):
         return step('whisper', 'Speech recognition')
     size = WHISPER[model][1]
+    if downloading:
+        return step('whisper', 'Speech recognition',
+                    f'Downloading Whisper {model} ({size})…', [])
     fixes = [dict(label=f'Download Whisper {model} ({size})', action='download')]
     if model not in ('tiny', 'base', 'small'):
         fixes.append(dict(label='Use Whisper small instead (480 MB)', settings=dict(speech_model='small')))
@@ -325,7 +328,8 @@ def steps(state):
     if not first['ok']:
         return [first]
     settings = state.get('settings', {})
-    result = [first, device_step(settings, state.get('outputs', [])), whisper_step(settings),
+    result = [first, device_step(settings, state.get('outputs', [])),
+              whisper_step(settings, downloading=bool(state.get('downloading') or state.get('download_progress'))),
               provider_step(settings, state.get('key_ready', False))]
     if result[-1]['ok']:
         result.append(model_step(settings))

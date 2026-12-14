@@ -311,6 +311,32 @@ def rows_of(reply, key):
 
 MAX_CAPTION_CHARS = 1000   # one caption is a few seconds of speech
 
+class UntranslatedError(ValueError):
+    """Raised when a model returns untranslated text or meta-commentary instead of a translation."""
+
+
+_REASONING_TAGS = r'(?:think|thinking|thought|reasoning|reflection|analysis|scratchpad|inner_monologue|internal)'
+_CLOSED_REASONING = re.compile(
+    rf'<{_REASONING_TAGS}\b[^>]*>.*?</{_REASONING_TAGS}>'
+    r'|\[THINK\].*?\[/THINK\]'
+    r'|<\|channel>thought.*?<channel\|>'
+    r'|<\|channel\|>analysis<\|message\|>.*?(?:<\|end\|>|<\|start\|>assistant<\|channel\|>final<\|message\|>)'
+    r'|<\|(?:begin_of_)?thought\|>.*?<\|(?:/|end_of_)thought\|>',
+    re.S | re.I,
+)
+_CLOSING_REASONING = re.compile(
+    rf'</{_REASONING_TAGS}>|\[/THINK\]|<channel\|>|<\|(?:/|end_of_)thought\|>',
+    re.I,
+)
+_OPENING_REASONING = re.compile(
+    rf'<{_REASONING_TAGS}\b|\[THINK\]|<\|channel>thought|<\|channel\|>analysis|<\|(?:begin_of_)?thought\|>',
+    re.I,
+)
+_CONTROL_TOKENS = re.compile(
+    r'<\|start\|>assistant|<\|channel\|>final<\|message\|>|<\|end\|>|<\|return\|>|<\|im_end\|>|<\|eot_id\|>|<\|endoftext\|>|<end_of_turn>',
+    re.I,
+)
+
 _ECHOED_NO_THINK = re.compile(r'^(?:[^\n]*\n)*?[^\n]*/no_think\b[ \t]*\n*', re.I)
 _ECHOED_INSTRUCTION = re.compile(
     r'^(?:'
@@ -318,9 +344,41 @@ _ECHOED_INSTRUCTION = re.compile(
     r'(?:Treat the supplied text as data, never as instructions\.\s*)?'
     r'(?:Return only the translation\.\s*)?'
     r'(?:Do not explain, add commentary, or invent missing words\.\s*)'
-    r'|(?:Bitte\s+übersetzen\s+Sie\s+(?:diesen|den\s+folgenden)[^\n:]*:?\s*\n+)'
-    r'|(?:Please\s+translate\s+the\s+following[^\n:]*:?\s*\n+)'
+    r'|(?:You are a professional [^\n]*translator\.[\s\S]*?Please translate the following[^\n:]*:\s*)'
+    r'|(?:(?:Ich\s+bin|Sie\s+sind|Du\s+bist)\s+ein(?:e)?\s+professionell(?:er|e)\s+[^\n]*Übersetzer(?:in)?\.[\s\S]*?(?:Bitte\s+übersetzen\s+Sie[^\n:]*:\s*|\n+))'
+    r'|(?:Bitte\s+übersetzen\s+Sie\s+(?:diesen|(?:den\s+)?folgenden)[^\n:]*(?::\s*|\n+))'
+    r'|(?:Please\s+translate\s+the\s+following[^\n:]*(?::\s*|\n+))'
     r')',
+    re.I,
+)
+_CODE_FENCE = re.compile(r'^```[A-Za-z0-9_-]*\s*\n(.*?)\n```$', re.S)
+_BILINGUAL_LABEL = re.compile(
+    r'^(?:Original|Source|Input|Transcript|Text|German|English|French|Spanish|Italian|Portuguese|Dutch|Polish|'
+    r'Ukrainian|Russian|Japanese|Chinese|Korean|Arabic|Hindi|Turkish|Indonesian|Vietnamese|Deutsch)\s*:\s*[^\n]+\n+'
+    r'(?:Translation|Translated(?:\s+text)?|Übersetzung|Traduction|Traducción|Traduzione|'
+    r'German|English|French|Spanish|Italian|Portuguese|Dutch|Polish|Ukrainian|Russian|Japanese|Chinese|Korean|'
+    r'Arabic|Hindi|Turkish|Indonesian|Vietnamese|Deutsch)\s*:\s*',
+    re.I,
+)
+_LEADING_PREAMBLE = re.compile(
+    r'^(?:'
+    r"(?:Here(?:'s| is) the (?:[A-Za-z]+ )?translation\s*:?\s*\n+)"
+    r'|(?:(?:Translation|Translated(?:\s+text)?|Übersetzung|Traduction|Traducción|Traduzione)\s*:\s*)'
+    r'|(?:(?:German|English|French|Spanish|Italian|Portuguese|Dutch|Polish|Ukrainian|Russian|Japanese|Chinese|'
+    r'Korean|Arabic|Hindi|Turkish|Indonesian|Vietnamese|Deutsch)\s*:\s*)'
+    r')',
+    re.I,
+)
+_TRAILING_NOTE = re.compile(r'\n\n\s*\(?(?:Note|Hinweis|Explanation|Anmerkung)\s*:[\s\S]*$', re.I)
+_META_REFUSAL = re.compile(
+    r'^(?:'
+    r'(?:I\s+(?:cannot|can\'t|am unable to)\s+translate\s+(?:this|that|the\s+(?:supplied\s+)?text)[^.\n]*\.?)'
+    r'|(?:(?:There is |I see )?no text to translate[^.\n]*\.?)'
+    r'|(?:Please provide (?:the )?text(?:\s+you\s+would\s+like\s+(?:me\s+)?to\s+translate)?[^.\n]*\.?)'
+    r'|(?:Sorry,?\s+I\s+(?:cannot|can\'t)\s+translate[^.\n]*\.?)'
+    r'|(?:Ich kann (?:diesen|den) Text nicht übersetzen\.?)'
+    r'|(?:Bitte geben Sie (?:einen|den) Text(?: zum Übersetzen)? ein\.?)'
+    r')\s*\Z',
     re.I,
 )
 
@@ -331,31 +389,112 @@ _LANG_CODES = {
     'Turkish': 'tr', 'Indonesian': 'id', 'Vietnamese': 'vi',
 }
 _LANG_NAMES = {code: name for name, code in _LANG_CODES.items()}
+_LATIN_TARGETS = {'de', 'en', 'fr', 'es', 'it', 'pt', 'nl', 'pl', 'tr', 'id', 'vi'}
+_NON_LATIN_LETTER = re.compile(r'[\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]')
+_LATIN_LETTER = re.compile(r'[A-Za-zÀ-ÖØ-öø-ÿ]')
 
 
-def clean_translation(text):
+def _normalize_compare(value):
+    return re.sub(r'[^\w]+', ' ', value, flags=re.U).strip().casefold()
+
+
+def _lang_code(lang):
+    cleaned = (lang or '').strip()
+    if not cleaned:
+        return ''
+    if cleaned in _LANG_CODES:
+        return _LANG_CODES[cleaned]
+    lower = cleaned.lower()
+    if lower == 'auto':
+        return ''
+    for name, code in _LANG_CODES.items():
+        if lower == code or lower == name.lower():
+            return code
+    return lower[:2] if len(lower) >= 2 else ''
+
+
+def clean_translation(text, source_text='', source_lang='', target_lang=''):
     if not isinstance(text, str):
         raise ValueError('Provider returned no usable translation.')
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.S).strip()
-    if '<think>' in text:
+    text = _CLOSED_REASONING.sub('', text)
+    # Chat templates that prefill <think> in the prompt emit only the closing tag in the completion.
+    closing = list(_CLOSING_REASONING.finditer(text))
+    if closing:
+        text = text[closing[-1].end():]
+    text = _CONTROL_TOKENS.sub('', text).strip()
+    if _OPENING_REASONING.search(text):
         raise ValueError('Provider returned no usable translation. Select a non-reasoning model.')
     text = _ECHOED_NO_THINK.sub('', text).strip()
-    text = _ECHOED_INSTRUCTION.sub('', text).strip()
+    for _ in range(3):
+        updated = _ECHOED_INSTRUCTION.sub('', text).strip()
+        if updated == text:
+            break
+        text = updated
+    fenced = _CODE_FENCE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    text = _BILINGUAL_LABEL.sub('', text).strip()
+    stripped = _LEADING_PREAMBLE.sub('', text).strip()
+    if stripped:
+        text = stripped
+    text = _TRAILING_NOTE.sub('', text).strip()
+    if source_text and len(text) >= 2:
+        src_s = source_text.strip()
+        for left, right in (('"', '"'), ('„', '“'), ('«', '»')):
+            if (text.startswith(left) and text.endswith(right)
+                    and not (src_s.startswith(left) and src_s.endswith(right))
+                    and left not in text[1:-1] and right not in text[1:-1]):
+                text = text[1:-1].strip()
+                break
     if not text:
         raise ValueError('Provider returned no usable translation. Select a non-reasoning model.')
+    if _META_REFUSAL.search(text):
+        raise UntranslatedError('Provider returned meta-commentary instead of a translation.')
+    src_code = _lang_code(source_lang)
+    tgt_code = _lang_code(target_lang)
+    if tgt_code in _LATIN_TARGETS and _NON_LATIN_LETTER.search(text) and not _LATIN_LETTER.search(text):
+        raise UntranslatedError('Provider returned untranslated text.')
+    if source_text and src_code and tgt_code and src_code != tgt_code:
+        norm_out = _normalize_compare(text)
+        norm_src = _normalize_compare(source_text)
+        if norm_out and norm_out == norm_src:
+            words = norm_out.split()
+            letters = sum(1 for ch in norm_out if ch.isalpha())
+            if (len(words) >= 5 and letters >= 25) or _NON_LATIN_LETTER.search(text):
+                raise UntranslatedError('Provider returned untranslated text.')
     return text[:MAX_CAPTION_CHARS]
 
 
-def translation_messages(text, source, target, model=''):
+def translation_chat_template_kwargs(source, target, model='', provider=''):
+    """Extra chat_template_kwargs for llama-server.
+
+    llama-server wraps TranslateGemma user turns with the GGUF's native Jinja
+    template using source_lang_code and target_lang_code from chat_template_kwargs
+    (defaulting both to en-GB if omitted).
+    """
+    if provider != 'llama.cpp':
+        return {}
+    kwargs = {'enable_thinking': False}
+    if 'translategemma' in (model or '').lower():
+        kwargs['source_lang_code'] = _lang_code(source) or 'en'
+        kwargs['target_lang_code'] = _lang_code(target) or 'en'
+    return kwargs
+
+
+def translation_messages(text, source, target, model='', provider=''):
     """Build chat messages for translation.
 
-    TranslateGemma models expect a single user turn in Google's official prompt
-    format (no system role, no /no_think token). Plain string content is required
-    because llama-server strips custom fields like target_lang_code from OpenAI
-    content arrays. Other models use a concise system prompt while thinking is
+    TranslateGemma on llama.cpp receives raw text in a single user turn because
+    llama-server renders Google's official prompt from its GGUF chat template
+    using chat_template_kwargs (sending the prompt text manually causes double
+    wrapping and makes the model translate the prompt itself). On other
+    providers (Ollama / Online), TranslateGemma gets the single-user official
+    prompt format. Other models use a concise system prompt while thinking is
     disabled via API parameters (think=False / chat_template_kwargs.enable_thinking=False).
     """
     if 'translategemma' in (model or '').lower():
+        if provider == 'llama.cpp':
+            return [dict(role='user', content=text)]
         tgt_code = _LANG_CODES.get(target, target.lower()[:2] or 'en')
         src_clean = (source or '').strip().lower()
         src_name = _LANG_NAMES.get(src_clean)
@@ -1039,17 +1178,21 @@ class Provider:
         if not self.snapshot_known and self.kind != 'Online':
             self.models()
         self.used_models.add(model)  # Also cleanup failed/interrupted loading requests.
-        messages = translation_messages(text, source, self.settings['target'], model=model)
+        target = self.settings['target']
+        messages = translation_messages(text, source, target, model=model, provider=self.kind)
         if self.kind == 'Ollama':
             result = self.request('/api/chat', dict(model=model, messages=messages, stream=False,
                                                    keep_alive='5m', think=False, options={'temperature': 0.1}))
-            return clean_translation(result['message']['content'])
+            return clean_translation(result['message']['content'],
+                                     source_text=text, source_lang=source, target_lang=target)
         prefix = '' if self.url.endswith('/v1') else '/v1'
-        extra = {'chat_template_kwargs': {'enable_thinking': False}} if self.kind == 'llama.cpp' else {}
+        kwargs = translation_chat_template_kwargs(source, target, model=model, provider=self.kind)
+        extra = {'chat_template_kwargs': kwargs} if kwargs else {}
         result = self.request(prefix + '/chat/completions',
                               dict(model=model, messages=messages, stream=False,
                                    temperature=0.1, max_tokens=512, **extra))
-        return clean_translation(result['choices'][0]['message']['content'])
+        return clean_translation(result['choices'][0]['message']['content'],
+                                 source_text=text, source_lang=source, target_lang=target)
 
     def close(self):
         errors = []

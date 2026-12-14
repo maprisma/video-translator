@@ -1,22 +1,53 @@
 """Disposable worker process. Models never live in the caption controller or GNOME Shell."""
 import json
+import os
 from pathlib import Path
 import importlib.util
 import queue
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from core import Provider, LANGUAGES, capture_command, audio_devices, local_provider_choice, suggest_model
+from core import Provider, LANGUAGES, UntranslatedError, capture_command, audio_devices, local_provider_choice, suggest_model
 import runtime_check
 import whisper_store
 from whisper_store import MODELS as WHISPER
 
 DOWNLOAD_DEADLINE = 3600  # seconds for one Whisper model download and check
+
+
+def _parse_size_bytes(label):
+    parts = (label or '').strip().split()
+    if len(parts) != 2:
+        return 0
+    try:
+        amount = float(parts[0])
+    except ValueError:
+        return 0
+    unit = parts[1].upper()
+    if unit == 'GB':
+        return int(amount * 1_000_000_000)
+    if unit == 'MB':
+        return int(amount * 1_000_000)
+    return 0
+
+
+def _dir_bytes(folder):
+    total = 0
+    for root, _, files in os.walk(folder, followlinks=False):
+        for name in files:
+            try:
+                info = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
 
 
 def speech_model_path(model):
@@ -162,7 +193,9 @@ class Backend:
             self.check('whisper', 'Whisper', 'ok', model + ' · downloaded and verified')
             return
         emit('status', message='Downloading/checking Whisper ' + model + '…')
-        repo, _, revision, _ = WHISPER[model]
+        repo, size_label, revision, _ = WHISPER[model]
+        expected_bytes = _parse_size_bytes(size_label)
+        emit('download_progress', model=model, downloaded=0, total=expected_bytes, percent=None, phase='downloading')
         store = whisper_store.private_store()
         download = Path(tempfile.mkdtemp(prefix='.download-', dir=store))
         # Exactly the pinned commit, into a private folder (not the shared Hugging Face
@@ -180,10 +213,23 @@ class Backend:
             repo, revision, str(download)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + DOWNLOAD_DEADLINE
+            last_report = 0.0
+            last_bytes = 0
             while self.download.poll() is None:
                 if self.stop.wait(0.2):
                     return
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if now - last_report >= 0.5:
+                    downloaded = _dir_bytes(download)
+                    if downloaded != last_bytes or last_report == 0.0:
+                        last_bytes = downloaded
+                        percent = None
+                        if expected_bytes > 0 and downloaded > 0:
+                            percent = min(99, int(downloaded * 100 / expected_bytes))
+                        emit('download_progress', model=model, downloaded=downloaded,
+                             total=expected_bytes, percent=percent, phase='downloading')
+                    last_report = now
+                if now > deadline:
                     self.download.terminate()
                     try:
                         self.download.wait(timeout=5)
@@ -195,6 +241,8 @@ class Backend:
             if self.download.returncode:
                 self.check('whisper', 'Whisper', 'error', 'Speech model download/load failed')
                 raise RuntimeError('Speech model download/load failed. Check internet access, disk space or the model name.')
+            emit('download_progress', model=model, downloaded=expected_bytes, total=expected_bytes,
+                 percent=100, phase='verifying')
             if not whisper_store.adopt(model, download):
                 self.check('whisper', 'Whisper', 'error', 'Downloaded model does not match its checksums')
                 raise RuntimeError('The downloaded speech model did not match its published checksums and was not used.')
@@ -293,7 +341,11 @@ class Backend:
                 continue
             previous = text
             emit('status', message=f'Detected {info.language} ({info.language_probability:.0%}) · translating…')
-            translated = self.provider.translate(text, info.language)
+            try:
+                translated = self.provider.translate(text, info.language)
+            except UntranslatedError:
+                emit('status', message='Skipped untranslated model output.')
+                continue
             if self.provider.kind == 'Online':
                 self.check('provider', 'Translation provider', 'ok', 'Online · translation request succeeded')
                 self.check('model', 'Translation model', 'ok', settings['model'])

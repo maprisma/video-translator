@@ -126,4 +126,37 @@ void main() {
     expect(notePos.dy, lessThan(860));
     expect((notePos.dy - startPos.dy).abs(), lessThan(120));
   });
+
+  testWidgets('downloading Whisper shows progress and Cancel download instead of Download', (tester) async {
+    final state = readyState()
+      ..['downloading'] = true
+      ..['download_progress'] = {
+        'model': 'turbo',
+        'downloaded': 800000000,
+        'total': 1600000000,
+        'percent': 50,
+        'phase': 'downloading',
+      }
+      ..['status'] = 'Downloading Whisper turbo… 50%'
+      ..['steps'] = [
+        {'id': 'runtime', 'ok': true},
+        {'id': 'device', 'ok': true},
+        {
+          'id': 'whisper',
+          'ok': false,
+          'problem': 'Downloading Whisper turbo (1.6 GB)…',
+          'fixes': [],
+        },
+      ];
+    final bridge = FakeBridge(state);
+    await pump(tester, bridge);
+    expect(find.text('Not ready yet'), findsOneWidget);
+    expect(find.text('Downloading Whisper turbo (1.6 GB)…'), findsOneWidget);
+    expect(find.text('50% · 800 MB / 1.6 GB'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.text('Download Whisper turbo (1.6 GB)'), findsNothing);
+    await tester.tap(find.text('Cancel download'));
+    await tester.pumpAndSettle();
+    expect(bridge.sent.last, {'action': 'cancel-download'});
+  });
 }

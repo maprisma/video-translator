@@ -565,6 +565,11 @@ class _TranslatorPageState extends State<TranslatorPage> {
                 child: Text(tr(status),
                     style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
               ),
+            if ((_state['downloading'] == true || _state['download_progress'] is Map) && nextStep(_state) == null)
+              Padding(
+                padding: const EdgeInsets.only(top: AppSpace.sm),
+                child: LinearProgressIndicator(value: _downloadProgressValue()),
+              ),
             if (destination.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: AppSpace.xs),
@@ -584,15 +589,59 @@ class _TranslatorPageState extends State<TranslatorPage> {
     ]);
   }
 
+  double? _downloadProgressValue() {
+    final progress = _state['download_progress'];
+    if (progress is! Map) return null;
+    if (progress['phase'] == 'verifying') return null;
+    final pct = progress['percent'];
+    if (pct is num) return (pct / 100.0).clamp(0.0, 1.0);
+    return null;
+  }
+
+  String _downloadProgressLabel() {
+    final progress = _state['download_progress'];
+    if (progress is! Map) return '';
+    if (progress['phase'] == 'verifying') return tr('Verifying checksums…');
+    final pct = progress['percent'];
+    final downloaded = progress['downloaded'];
+    final total = progress['total'];
+    if (pct is num && downloaded is num && total is num && total > 0) {
+      return '${pct.round()}% · ${_formatBytes(downloaded.toInt())} / ${_formatBytes(total.toInt())}';
+    }
+    if (pct is num) return '${pct.round()}%';
+    return '';
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes >= 1000000000) return '${(bytes / 1000000000).toStringAsFixed(1)} GB';
+    return '${(bytes / 1000000).round()} MB';
+  }
+
   Widget? _stepGroup() {
     final step = nextStep(_state);
     if (step == null) return null;
+    final downloading = _state['downloading'] == true || _state['download_progress'] is Map;
+    final progressLabel = downloading ? _downloadProgressLabel() : '';
+    final cancelAction = _state['downloading'] == true ? 'cancel-download' : 'stop';
     return PrefGroup(title: tr('Not ready yet'), children: [
-      PrefRow(title: step.text),
+      PrefRow(title: step.text, subtitle: progressLabel.isNotEmpty ? progressLabel : null),
+      if (downloading)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(AppSpace.md, 0, AppSpace.md, AppSpace.sm),
+          child: LinearProgressIndicator(value: _downloadProgressValue()),
+        ),
+      if (downloading && step.fixes.isEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.md, vertical: AppSpace.xs),
+          child: OutlinedButton(
+            onPressed: () => _send({'action': cancelAction}),
+            child: Text(tr('Cancel download')),
+          ),
+        ),
       for (final (index, fix) in step.fixes.indexed)
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: AppSpace.md, vertical: AppSpace.xs),
-          child: index == 0
+          child: index == 0 && !fix.requests.any((r) => r['action'] == 'cancel-download')
               ? FilledButton(onPressed: () => _applyFix(fix), child: Text(fix.label))
               : OutlinedButton(onPressed: () => _applyFix(fix), child: Text(fix.label)),
         ),

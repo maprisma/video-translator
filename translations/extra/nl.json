@@ -299,5 +299,6 @@
   "Could not confirm that the server on this loopback port belongs to your user account; refusing to send text to it.": "Kon niet bevestigen dat de server op deze loopback-poort van jouw gebruikersaccount is; tekst verzenden geweigerd.",
   "llama.cpp is running — no models in {0} yet.": "llama.cpp draait — nog geen modellen in {0}.",
   "llama.cpp has no models in {0} yet.": "llama.cpp heeft nog geen modellen in {0}.",
-  "its model folder": "zijn modelmap"
+  "its model folder": "zijn modelmap",
+  "Verifying checksums…": "Controlesommen worden gecontroleerd…"
 }
