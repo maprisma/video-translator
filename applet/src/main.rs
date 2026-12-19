@@ -138,6 +138,7 @@ struct Translator {
     expanded: Option<Section>,
     shot: Shot,
     corners: String, // Settings › Corners (corners.rs)
+    app_skin: String,
     skin: String,
     screenshot_key: bool,
     /// The settings page (Language, F12, Corners, captions) shows instead of the menu.
@@ -476,11 +477,11 @@ impl Translator {
             }
         }
 
-        page = page.push(row_of(tr("App skin"), choice(skin::label(&self.skin, tr), Section::Skin)));
+        page = page.push(row_of(tr("App skin"), choice(skin::label(&self.app_skin, tr), Section::Skin)));
         if self.expanded == Some(Section::Skin) {
-            for skin in skin::SKINS {
+            for skin in skin::APP_SKINS {
                 let name = skin::label(skin, tr);
-                let label = if self.skin == skin { format!("✓ {name}") } else { name };
+                let label = if self.app_skin == skin { format!("✓ {name}") } else { name };
                 let entry: Element<Message> = if let Some(st) = skin::style(skin) {
                     let dot = container(space::horizontal())
                         .width(Length::Fixed(10.0)).height(Length::Fixed(10.0))
@@ -555,7 +556,8 @@ impl Translator {
             let (screenshot_key, corners, skin) = i18n::look_settings();
             self.screenshot_key = screenshot_key;
             self.corners = corners::normalize(&corners).to_string();
-            self.skin = skin::normalize(&skin).to_string();
+            self.app_skin = skin::normalize_app((!skin.is_empty()).then_some(skin.as_str())).to_string();
+            self.skin = skin::resolve_app_skin(Some(&self.app_skin)).to_string();
             corners::set_current(&self.corners);
         }
         // The desktop's colours and corners (Maprisma Theme can change them any time); the
@@ -688,7 +690,9 @@ impl cosmic::Application for Translator {
             }
             // The view reads the look itself (active_theme, corners); this message's redraw
             // is all a change needs, in the popup and on the panel icon.
-            Message::LookRefreshed => {}
+            Message::LookRefreshed => {
+                self.skin = skin::resolve_app_skin(Some(&self.app_skin)).to_string();
+            }
             Message::Brief(state) => self.running = state.is_some_and(|s| flag(&s, "running")),
             Message::State(state) => {
                 if state.get("error").is_none() && state.get("settings").is_some() && self.busy == 0 {
@@ -759,7 +763,8 @@ impl cosmic::Application for Translator {
             }
             Message::Skin(choice) => {
                 self.expanded = None;
-                self.save_interface(skin::KEY, json!(skin::normalize(&choice)));
+                let choice = skin::normalize_app(Some(&choice));
+                self.save_interface(skin::KEY, json!(choice));
                 return self.read_look();
             }
             Message::SetShotKey(on) => {

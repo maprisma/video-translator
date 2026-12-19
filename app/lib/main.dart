@@ -50,7 +50,7 @@ Future<void> main() async {
 }
 
 String _readInstalledVersion() {
-  const fallback = '1.3.22';
+  const fallback = '1.3.23';
   try {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
     final file = File('$exeDir/data/flutter_assets/version.json');
@@ -108,6 +108,8 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
   Timer? _lookTimer;
   /// Maprisma Settings › App windows: see-through windows for all Maprisma apps (window_style.dart).
   WindowStyleWatcher? _windowStyle;
+  /// Maprisma Settings › All Maprisma apps: global App Skin for apps set to Follow Maprisma.
+  GlobalSkinWatcher? _globalSkin;
 
   /// Hyprland: the window's place, kept next to its size and put back each time it shows
   /// (window.dart); null in tests.
@@ -135,6 +137,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
       WidgetsBinding.instance.addObserver(this);
       _lookTimer = Timer.periodic(DesktopLookWatcher.filesEvery, (_) => _reloadLook());
       _windowStyle = WindowStyleWatcher();
+      _globalSkin = GlobalSkinWatcher();
       _windowPlace = WindowPlaceKeeper(saved: appWindow.readPlace(), save: (x, y) async => appWindow.savePlace(x, y))..start();
     }
   }
@@ -143,6 +146,7 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
   void dispose() {
     _lookTimer?.cancel();
     _windowStyle?.dispose();
+    _globalSkin?.dispose();
     _windowPlace?.dispose();
     if (_ownsUpdater) _updater.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -163,9 +167,12 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
-    final style = _windowStyle;
-    if (style == null) return _app(1);
-    return ValueListenableBuilder<double>(valueListenable: style, builder: (context, alpha, _) => _app(alpha));
+    final listenables = <Listenable>[?_windowStyle, ?_globalSkin];
+    if (listenables.isEmpty) return _app(1);
+    return ListenableBuilder(
+      listenable: Listenable.merge(listenables),
+      builder: (context, _) => _app(_windowStyle?.value ?? 1),
+    );
   }
 
   Widget _app(double alpha) {
@@ -182,14 +189,15 @@ class _TranslatorAppState extends State<TranslatorApp> with WidgetsBindingObserv
               ...desktop.colors,
             };
             final radius = cornerRadius(settings.corners, desktop.rounding);
+            final effectiveSkin = resolveAppSkin(settings.skin, globalSkin: _globalSkin?.value);
             return MaterialApp(
               title: tr('Maprisma Video Translator'),
               debugShowCheckedModeBanner: false,
               navigatorKey: shotNavigator,
               scaffoldMessengerKey: shotMessenger,
-              themeMode: settings.skin == 'native' ? appThemeMode(colors) : ThemeMode.dark,
-              theme: withWindowAlpha(applySkinToTheme(appTheme(Brightness.light, colors, radius, fonts: desktop.fonts), settings.skin, radius: radius), alpha),
-              darkTheme: withWindowAlpha(applySkinToTheme(appTheme(Brightness.dark, colors, radius, fonts: desktop.fonts), settings.skin, radius: radius), alpha),
+              themeMode: effectiveSkin == 'native' ? appThemeMode(colors) : ThemeMode.dark,
+              theme: withWindowAlpha(applySkinToTheme(appTheme(Brightness.light, colors, radius, fonts: desktop.fonts), effectiveSkin, radius: radius), alpha),
+              darkTheme: withWindowAlpha(applySkinToTheme(appTheme(Brightness.dark, colors, radius, fonts: desktop.fonts), effectiveSkin, radius: radius), alpha),
               builder: (context, child) {
                 _desktop.syncHeader(Theme.of(context));
                 return ShotScope(child: child!);

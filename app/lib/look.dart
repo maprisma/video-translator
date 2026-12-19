@@ -22,7 +22,7 @@ const cornerChoices = ['desktop', 'slight', 'rounded', 'square'];
 
 @immutable
 class LookSettings {
-  const LookSettings({this.screenshotKey = true, this.corners = 'desktop', this.skin = 'native'});
+  const LookSettings({this.screenshotKey = true, this.corners = 'desktop', this.skin = followSkin});
   final bool screenshotKey;
   final String corners;
   final String skin;
@@ -35,7 +35,7 @@ class LookSettings {
     return LookSettings(
       screenshotKey: key is bool ? key : true,
       corners: cornerChoices.contains(corners) ? corners as String : 'desktop',
-      skin: normalizeSkin(map[skinKey] is String ? map[skinKey] as String : null),
+      skin: normalizeAppSkin(map[skinKey] is String ? map[skinKey] as String : null),
     );
   }
 
@@ -71,8 +71,8 @@ void saveLook({bool? screenshotKey, String? corners, String? skin, File? file}) 
     if (corners == 'desktop') { settings.remove('corners'); } else { settings['corners'] = corners; }
   }
   if (skin != null) {
-    final id = normalizeSkin(skin); // the applet reads the file too, strictly: store the id
-    if (id == 'native') { settings.remove(skinKey); } else { settings[skinKey] = id; }
+    final id = normalizeAppSkin(skin); // the applet reads the file too, strictly: store the id
+    if (id == followSkin) { settings.remove(skinKey); } else { settings[skinKey] = id; }
   }
   target.parent.createSync(recursive: true);
   replaceFileAtomically(target, jsonEncode(settings));

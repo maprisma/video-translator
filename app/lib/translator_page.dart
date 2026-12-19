@@ -505,7 +505,7 @@ class _TranslatorPageState extends State<TranslatorPage> {
         subtitle: tr('Visual accent for cards and borders; Native keeps your desktop theme untouched.'),
         suffixes: [ChoiceButton(
           title: tr('App skin'),
-          options: [for (final choice in appSkins) (choice, skinLabel(choice, tr))],
+          options: [for (final choice in perAppSkins) (choice, skinLabel(choice, tr))],
           value: look.value.skin,
           optionColor: (choice) => skinStyle(choice)?.accent,
           onPick: (value) => save(() => saveLook(skin: value)),

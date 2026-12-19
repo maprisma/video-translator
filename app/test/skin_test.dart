@@ -57,6 +57,8 @@ void main() {
     saveLook(skin: ' Disco ', file: file);
     expect(jsonDecode(file.readAsStringSync()), {'skin': 'disco'});
     saveLook(skin: ' NATIVE', file: file);
+    expect(jsonDecode(file.readAsStringSync()), {'skin': 'native'});
+    saveLook(skin: ' FOLLOW', file: file);
     expect(jsonDecode(file.readAsStringSync()), <String, dynamic>{});
     final language = interfaceLanguage;
     addTearDown(() => interfaceLanguage = language);
@@ -94,7 +96,7 @@ void main() {
     expect(glass.menuTheme.style!.backgroundColor!.resolve({})!.a, 1);
   });
 
-  test('persistence omits native and preserves other settings', () {
+  test('persistence omits follow and preserves other settings', () {
     final dir = Directory.systemTemp.createTempSync('skin-test-');
     addTearDown(() => dir.deleteSync(recursive: true));
     final file = File('${dir.path}/interface.json')
@@ -109,11 +111,12 @@ void main() {
       'corners': 'square',
       'skin': 'disco',
     });
-    saveLook(skin: 'native', file: file);
+    saveLook(skin: 'follow', file: file);
     expect(jsonDecode(file.readAsStringSync()), {
       'language': 'de',
       'corners': 'square',
     });
+    expect(LookSettings.fromJson({}).skin, 'follow');
   });
 
   testWidgets('settings selection saves and applies skin immediately', (
@@ -135,7 +138,7 @@ void main() {
     await tester.pumpWidget(TranslatorApp(bridge: _Bridge(), onClose: () {}));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('App skin').first);
-    await tester.tap(find.text('Native').first);
+    await tester.tap(find.text('Follow Maprisma').first);
     await tester.pumpAndSettle();
     expect(find.text('Disco'), findsWidgets);
     await tester.tap(find.text('Disco').last);
